@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.SplitBox" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F8FAFC</item>
+        <item name="android:windowSplashScreenBackground">#F8FAFC</item>
+    </style>
+</resources>
