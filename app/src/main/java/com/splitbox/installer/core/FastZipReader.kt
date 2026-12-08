@@ -69,6 +69,9 @@ class FastZipReader(private val channel: FileChannel) {
             locBuf.order(ByteOrder.LITTLE_ENDIAN)
             if (locBuf.getInt(0) == ZIP64_LOCATOR_SIG) {
                 val zip64EocdOffset = locBuf.getLong(8)
+                if (zip64EocdOffset < 0 || zip64EocdOffset > fileSize - 56) {
+                    throw IOException("ZIP64 EOCD offset invalide ($zip64EocdOffset)")
+                }
                 val z64Buf = readFullyAt(zip64EocdOffset, 56)
                 z64Buf.order(ByteOrder.LITTLE_ENDIAN)
                 if (z64Buf.getInt(0) == ZIP64_EOCD_SIG) {
@@ -79,7 +82,7 @@ class FastZipReader(private val channel: FileChannel) {
             }
         }
 
-        if (cdOffset < 0 || cdOffset + cdSize > fileSize) {
+        if (cdOffset < 0 || cdSize < 0 || cdOffset > fileSize || cdSize > fileSize - cdOffset || cdSize > Int.MAX_VALUE) {
             throw IOException("Central Directory ZIP invalide (offset=$cdOffset, size=$cdSize)")
         }
 
@@ -112,17 +115,18 @@ class FastZipReader(private val channel: FileChannel) {
                 while (ePos + 4 <= extraEnd) {
                     val headerId = cdBuf.getShort(ePos).toInt() and 0xFFFF
                     val dataSize = cdBuf.getShort(ePos + 2).toInt() and 0xFFFF
+                    val fieldEnd = min(ePos + 4 + dataSize, extraEnd)
                     if (headerId == 0x0001) {
                         var fieldPos = ePos + 4
-                        if (uncompSize == 0xFFFFFFFFL && fieldPos + 8 <= ePos + 4 + dataSize) {
+                        if (uncompSize == 0xFFFFFFFFL && fieldPos + 8 <= fieldEnd) {
                             uncompSize = cdBuf.getLong(fieldPos)
                             fieldPos += 8
                         }
-                        if (compSize == 0xFFFFFFFFL && fieldPos + 8 <= ePos + 4 + dataSize) {
+                        if (compSize == 0xFFFFFFFFL && fieldPos + 8 <= fieldEnd) {
                             compSize = cdBuf.getLong(fieldPos)
                             fieldPos += 8
                         }
-                        if (localOffset == 0xFFFFFFFFL && fieldPos + 8 <= ePos + 4 + dataSize) {
+                        if (localOffset == 0xFFFFFFFFL && fieldPos + 8 <= fieldEnd) {
                             localOffset = cdBuf.getLong(fieldPos)
                         }
                         break
@@ -147,6 +151,10 @@ class FastZipReader(private val channel: FileChannel) {
     }
 
     fun openEntryStream(entry: ZipEntryMeta): InputStream {
+        val fileSize = channel.size()
+        if (entry.localHeaderOffset < 0 || entry.localHeaderOffset > fileSize - 30) {
+            throw IOException("Local File Header hors limites pour ${entry.name}")
+        }
         val localHdr = readFullyAt(entry.localHeaderOffset, 30)
         localHdr.order(ByteOrder.LITTLE_ENDIAN)
         if (localHdr.getInt(0) != LOCAL_HEADER_SIG) {
@@ -155,6 +163,9 @@ class FastZipReader(private val channel: FileChannel) {
         val localNameLen = localHdr.getShort(26).toInt() and 0xFFFF
         val localExtraLen = localHdr.getShort(28).toInt() and 0xFFFF
         val dataOffset = entry.localHeaderOffset + 30L + localNameLen + localExtraLen
+        if (entry.compressedSize < 0 || dataOffset > fileSize || entry.compressedSize > fileSize - dataOffset) {
+            throw IOException("Données ZIP tronquées pour ${entry.name}")
+        }
 
         val bounded = ChannelSliceInputStream(channel, dataOffset, entry.compressedSize)
         return when (entry.method) {
@@ -173,16 +184,19 @@ class FastZipReader(private val channel: FileChannel) {
     }
 
     fun readEntryBytes(entry: ZipEntryMeta, maxBytes: Int = 8 * 1024 * 1024): ByteArray {
-        if (entry.uncompressedSize > maxBytes) {
+        require(maxBytes >= 0) { "maxBytes doit être positif ($maxBytes)" }
+        if (entry.uncompressedSize < 0 || entry.uncompressedSize > maxBytes) {
             throw IOException("Entrée ${entry.name} trop volumineuse (${entry.uncompressedSize} octets)")
         }
-        val out = ByteArrayOutputStream(entry.uncompressedSize.toInt().coerceIn(256, maxBytes))
+        val initialCap = entry.uncompressedSize.toInt().coerceIn(min(256, maxBytes), maxBytes)
+        val out = ByteArrayOutputStream(initialCap)
         openEntryStream(entry).use { input ->
             val buf = ByteArray(16384)
             var total = 0
             while (true) {
                 val read = input.read(buf)
-                if (read <= 0) break
+                if (read < 0) break
+                if (read == 0) continue
                 total += read
                 if (total > maxBytes) throw IOException("Entrée ${entry.name} dépasse $maxBytes octets")
                 out.write(buf, 0, read)
@@ -192,6 +206,9 @@ class FastZipReader(private val channel: FileChannel) {
     }
 
     private fun readFullyAt(offset: Long, length: Int): ByteBuffer {
+        if (offset < 0 || length < 0) {
+            throw IOException("Offset ou longueur ZIP invalide (offset=$offset, length=$length)")
+        }
         val buf = ByteBuffer.allocate(length)
         var pos = offset
         while (buf.hasRemaining()) {
@@ -223,6 +240,7 @@ class FastZipReader(private val channel: FileChannel) {
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
             if (remaining <= 0) return -1
             val toRead = min(len.toLong(), remaining).toInt()
             if (toRead <= 0) return 0

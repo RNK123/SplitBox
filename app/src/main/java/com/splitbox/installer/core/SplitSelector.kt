@@ -19,6 +19,8 @@ object SplitSelector {
         "arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86", "mips", "mips64"
     )
 
+    private val HYPHENATED_ABIS = listOf("arm64-v8a", "armeabi-v7a")
+
     private val DPI_ORDER = listOf(
         "ldpi" to 120,
         "mdpi" to 160,
@@ -31,14 +33,36 @@ object SplitSelector {
 
     private val DPI_SPECIAL = setOf("nodpi", "anydpi")
 
+    internal fun isSafeEntryPath(path: String): Boolean {
+        if (path.isBlank() || path.startsWith("/") || path.contains('\\') || path.contains('\u0000')) {
+            return false
+        }
+        return path.split('/').none { it == ".." }
+    }
+
     fun selectSplits(
         entries: List<ZipEntryMeta>,
         device: DeviceProfile
     ): SplitSelectionResult {
-        val apkEntries = entries.filter { !it.isDirectory && it.name.lowercase().endsWith(".apk") }
+        val dedupedByPath = LinkedHashMap<String, ZipEntryMeta>(entries.size)
+        for (entry in entries) {
+            if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true) && isSafeEntryPath(entry.name)) {
+                dedupedByPath[entry.name] = entry
+            }
+        }
+        val apkEntries = dedupedByPath.values.toList()
         if (apkEntries.isEmpty()) {
             return SplitSelectionResult(emptyList(), null)
         }
+
+        val normalizedAbis = device.supportedAbis
+            .map { it.trim().lowercase().replace("-", "_") }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val normalizedLangs = device.languages
+            .map { it.trim().lowercase().replace("-", "_") }
+            .filter { it.isNotBlank() }
+            .distinct()
 
         val parsed = apkEntries.map { entry -> classifyEntry(entry, apkEntries.size) }
 
@@ -55,21 +79,21 @@ object SplitSelector {
             // ABI: choisir la meilleure architecture supportée
             val abiSplits = moduleSplits.filter { it.category == SplitCategory.ABI }
             if (abiSplits.isNotEmpty()) {
-                val bestAbi = device.supportedAbis.firstNotNullOfOrNull { devAbi ->
+                val bestAbi = normalizedAbis.firstNotNullOfOrNull { devAbi ->
                     abiSplits.firstOrNull { it.qualifier == devAbi }
                 }
                 if (bestAbi != null) {
                     selectedPaths.add(bestAbi.entryPath)
                 } else {
                     val available = abiSplits.mapNotNull { it.qualifier }.distinct().joinToString(", ")
-                    abiWarning = "Aucune architecture compatible trouvée ($available) pour ${device.supportedAbis.firstOrNull() ?: "cet appareil"}."
+                    abiWarning = "Aucune architecture compatible trouvée ($available) pour ${normalizedAbis.firstOrNull() ?: "cet appareil"}."
                 }
             }
 
             // DPI: correspondance exacte, sinon densité supérieure la plus proche, sinon la plus proche
             val dpiSplits = moduleSplits.filter { it.category == SplitCategory.DPI }
             if (dpiSplits.isNotEmpty()) {
-                val exact = dpiSplits.firstOrNull { it.qualifier == device.densityBucket }
+                val exact = dpiSplits.firstOrNull { it.qualifier == device.densityBucket.lowercase() }
                 val chosen = exact ?: pickBestDpi(dpiSplits, device.densityDpi)
                 if (chosen != null) selectedPaths.add(chosen.entryPath)
             }
@@ -80,12 +104,16 @@ object SplitSelector {
                 val matched = langSplits.filter { split ->
                     val q = split.qualifier ?: return@filter false
                     val baseLang = q.substringBefore("_")
-                    device.languages.any { it == baseLang || it == q }
+                    normalizedLangs.any { devLang ->
+                        devLang == q || devLang == baseLang || devLang.substringBefore("_") == baseLang
+                    }
                 }
                 if (matched.isNotEmpty()) {
                     matched.forEach { selectedPaths.add(it.entryPath) }
                 } else {
-                    langSplits.firstOrNull { it.qualifier == "en" }?.let { selectedPaths.add(it.entryPath) }
+                    (langSplits.firstOrNull { it.qualifier == "en" }
+                        ?: langSplits.firstOrNull { it.qualifier?.startsWith("en_") == true })
+                        ?.let { selectedPaths.add(it.entryPath) }
                 }
             }
 
@@ -99,7 +127,7 @@ object SplitSelector {
 
         val finalSplits = parsed.map { item ->
             val isCompatible = when (item.category) {
-                SplitCategory.ABI -> item.qualifier in device.supportedAbis
+                SplitCategory.ABI -> item.qualifier in normalizedAbis
                 else -> true
             }
             item.copy(
@@ -130,7 +158,7 @@ object SplitSelector {
 
     private fun classifyEntry(entry: ZipEntryMeta, totalApks: Int): SplitApkEntry {
         val fileName = entry.name.substringAfterLast('/')
-        val stem = fileName.removeSuffix(".apk").removeSuffix(".APK")
+        val stem = if (fileName.endsWith(".apk", ignoreCase = true)) fileName.dropLast(4) else fileName
         val lowerStem = stem.lowercase()
 
         // Cas 1: base.apk ou <pkg>.apk unique / principal
@@ -176,6 +204,14 @@ object SplitSelector {
             )
         }
 
+        for (hyphenAbi in HYPHENATED_ABIS) {
+            val suffix = "-$hyphenAbi"
+            if (lowerStem.endsWith(suffix) && lowerStem.length > suffix.length) {
+                val mod = lowerStem.dropLast(suffix.length)
+                return buildSplit(mod, hyphenAbi, entry, fileName)
+            }
+        }
+
         val dashIdx = lowerStem.lastIndexOf('-')
         if (dashIdx > 0) {
             val mod = lowerStem.substring(0, dashIdx)
@@ -185,17 +221,18 @@ object SplitSelector {
             }
         }
 
-        // Cas 5: <module>.<q>.apk ou <pkg>.apk dans XAPK
-        val dotIdx = lowerStem.lastIndexOf('.')
-        if (dotIdx > 0) {
-            val mod = lowerStem.substring(0, dotIdx)
-            val q = lowerStem.substring(dotIdx + 1)
+        // Cas 5a: <module>.config.<q>.apk (ex: feature_ar.config.arm64_v8a.apk)
+        val configMarker = ".config."
+        val configIdx = lowerStem.lastIndexOf(configMarker)
+        if (configIdx > 0) {
+            val mod = lowerStem.substring(0, configIdx)
+            val q = lowerStem.substring(configIdx + configMarker.length)
             if (isKnownQualifier(q)) {
                 return buildSplit(mod, q, entry, fileName)
             }
         }
 
-        // Si le nom ressemble à un package (ex: com.whatsapp.apk) dans un XAPK
+        // Cas 5b: Si le nom ressemble à un package (ex: com.whatsapp.apk, com.example.app.apk) dans un XAPK
         val isPackageLikeBase = !lowerStem.startsWith("split_") && !lowerStem.startsWith("config.") && lowerStem.count { it == '.' } >= 2
         if (isPackageLikeBase) {
             return SplitApkEntry(
@@ -209,6 +246,16 @@ object SplitSelector {
                 required = true,
                 compatibleWithDevice = true
             )
+        }
+
+        // Cas 5c: <module>.<q>.apk
+        val dotIdx = lowerStem.lastIndexOf('.')
+        if (dotIdx > 0) {
+            val mod = lowerStem.substring(0, dotIdx)
+            val q = lowerStem.substring(dotIdx + 1)
+            if (isKnownQualifier(q)) {
+                return buildSplit(mod, q, entry, fileName)
+            }
         }
 
         return SplitApkEntry(

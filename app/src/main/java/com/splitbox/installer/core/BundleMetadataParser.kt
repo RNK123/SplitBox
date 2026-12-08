@@ -71,8 +71,13 @@ object BundleMetadataParser {
     fun parseXapkManifest(raw: String): ParsedBundleMetadata? = runCatching {
         val m = json.decodeFromString<XapkManifest>(raw)
         val obbs = m.expansions.mapNotNull { exp ->
-            val target = exp.installPath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            exp.file to target.trimStart('/')
+            val src = exp.file.trim()
+            val target = exp.installPath?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            if (!SplitSelector.isSafeEntryPath(src) || !SplitSelector.isSafeEntryPath(target)) {
+                return@mapNotNull null
+            }
+            src to target
         }
         ParsedBundleMetadata(
             appName = m.name?.takeIf { it.isNotBlank() },

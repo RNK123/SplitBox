@@ -134,39 +134,12 @@ class BundleInspector(private val context: Context) {
         initialFormat: BundleFormat,
         device: DeviceProfile
     ): InspectedPackage {
-        val entries = reader.listEntries()
-        val entryByName = entries.associateBy { it.name.lowercase() }
-
-        var detectedFormat = initialFormat
-        var metadata: ParsedBundleMetadata? = null
-
-        entryByName["manifest.json"]?.let { entry ->
-            detectedFormat = BundleFormat.XAPK
-            val raw = String(reader.readEntryBytes(entry), StandardCharsets.UTF_8)
-            metadata = BundleMetadataParser.parseXapkManifest(raw)
-        }
-
-        if (metadata == null) {
-            entryByName["info.json"]?.let { entry ->
-                detectedFormat = BundleFormat.APKM
-                val raw = String(reader.readEntryBytes(entry), StandardCharsets.UTF_8)
-                metadata = BundleMetadataParser.parseApkmInfo(raw)
-            }
-        }
-
-        if (metadata == null) {
-            val saiEntry = entryByName["meta.sai_v2.json"] ?: entryByName["meta.sai_v1.json"]
-            if (saiEntry != null) {
-                detectedFormat = BundleFormat.APKS
-                val raw = String(reader.readEntryBytes(saiEntry), StandardCharsets.UTF_8)
-                metadata = BundleMetadataParser.parseSaiMeta(raw)
-            }
-        }
-
-        val selection = SplitSelector.selectSplits(entries, device)
-        if (selection.splits.isEmpty()) {
-            error("Aucun fichier APK trouvé dans cette archive.")
-        }
+        val core = inspectArchiveCore(reader, initialFormat, device)
+        val entries = core.entries
+        val entryByName = core.entryByLowerName
+        val detectedFormat = core.format
+        val metadata = core.metadata
+        val selection = core.selection
 
         var iconBitmap: Bitmap? = null
         val iconEntryName = metadata?.iconEntryName?.lowercase() ?: "icon.png"
@@ -201,15 +174,6 @@ class BundleInspector(private val context: Context) {
         val minSdk = metadata?.minSdk ?: apkArchiveInfo?.minSdk
         val finalIcon = iconBitmap ?: apkArchiveInfo?.icon
 
-        val obbs = metadata?.obbMappings?.mapNotNull { (entryPath, installPath) ->
-            val obbEntry = entries.firstOrNull { it.name == entryPath } ?: return@mapNotNull null
-            ObbEntry(
-                entryPath = obbEntry.name,
-                installPath = installPath,
-                sizeBytes = obbEntry.uncompressedSize
-            )
-        }.orEmpty()
-
         val installed = pkgName?.let { queryInstalledInfo(it) }
         val comparison = compareVersions(versionCode, installed)
 
@@ -225,7 +189,7 @@ class BundleInspector(private val context: Context) {
             minSdk = minSdk,
             iconBitmap = finalIcon,
             splits = selection.splits,
-            obbFiles = obbs,
+            obbFiles = core.obbFiles,
             installedInfo = installed,
             versionComparison = comparison,
             abiWarning = selection.abiWarning,
@@ -291,16 +255,6 @@ class BundleInspector(private val context: Context) {
         InstalledAppInfo(versionName = info.versionName, versionCode = code)
     }.getOrNull()
 
-    private fun compareVersions(newCode: Long?, installed: InstalledAppInfo?): VersionComparison {
-        if (installed == null) return VersionComparison.NEW_INSTALL
-        if (newCode == null) return VersionComparison.UPDATE
-        return when {
-            newCode > installed.versionCode -> VersionComparison.UPDATE
-            newCode == installed.versionCode -> VersionComparison.SAME_VERSION
-            else -> VersionComparison.DOWNGRADE
-        }
-    }
-
     private fun queryDisplayNameAndSize(uri: Uri): Pair<String, Long> {
         var name = uri.lastPathSegment?.substringAfterLast('/') ?: "package.apk"
         var size = -1L
@@ -343,5 +297,91 @@ class BundleInspector(private val context: Context) {
         drawable.setBounds(0, 0, canvas.width, canvas.height)
         drawable.draw(canvas)
         return bitmap
+    }
+
+    internal data class ArchiveInspectionCore(
+        val format: BundleFormat,
+        val metadata: ParsedBundleMetadata?,
+        val selection: SplitSelectionResult,
+        val obbFiles: List<ObbEntry>,
+        val entries: List<ZipEntryMeta>,
+        val entryByLowerName: Map<String, ZipEntryMeta>
+    )
+
+    companion object {
+        internal fun compareVersions(newCode: Long?, installed: InstalledAppInfo?): VersionComparison {
+            if (installed == null) return VersionComparison.NEW_INSTALL
+            if (newCode == null) return VersionComparison.UPDATE
+            return when {
+                newCode > installed.versionCode -> VersionComparison.UPDATE
+                newCode == installed.versionCode -> VersionComparison.SAME_VERSION
+                else -> VersionComparison.DOWNGRADE
+            }
+        }
+
+        internal fun inspectArchiveCore(
+            reader: FastZipReader,
+            initialFormat: BundleFormat,
+            device: DeviceProfile
+        ): ArchiveInspectionCore {
+            val entries = reader.listEntries()
+            val entryByName = entries.associateBy { it.name.lowercase() }
+
+            var detectedFormat = initialFormat
+            var metadata: ParsedBundleMetadata? = null
+
+            entryByName["manifest.json"]?.let { entry ->
+                detectedFormat = BundleFormat.XAPK
+                metadata = runCatching {
+                    val raw = String(reader.readEntryBytes(entry), StandardCharsets.UTF_8)
+                    BundleMetadataParser.parseXapkManifest(raw)
+                }.getOrNull()
+            }
+
+            if (metadata == null) {
+                entryByName["info.json"]?.let { entry ->
+                    detectedFormat = BundleFormat.APKM
+                    metadata = runCatching {
+                        val raw = String(reader.readEntryBytes(entry), StandardCharsets.UTF_8)
+                        BundleMetadataParser.parseApkmInfo(raw)
+                    }.getOrNull()
+                }
+            }
+
+            if (metadata == null) {
+                val saiEntry = entryByName["meta.sai_v2.json"] ?: entryByName["meta.sai_v1.json"]
+                if (saiEntry != null) {
+                    detectedFormat = BundleFormat.APKS
+                    metadata = runCatching {
+                        val raw = String(reader.readEntryBytes(saiEntry), StandardCharsets.UTF_8)
+                        BundleMetadataParser.parseSaiMeta(raw)
+                    }.getOrNull()
+                }
+            }
+
+            val selection = SplitSelector.selectSplits(entries, device)
+            if (selection.splits.isEmpty()) {
+                error("Aucun fichier APK trouvé dans cette archive.")
+            }
+
+            val obbs = metadata?.obbMappings?.mapNotNull { (entryPath, installPath) ->
+                val obbEntry = entries.firstOrNull { !it.isDirectory && it.name == entryPath }
+                    ?: return@mapNotNull null
+                ObbEntry(
+                    entryPath = obbEntry.name,
+                    installPath = installPath,
+                    sizeBytes = obbEntry.uncompressedSize
+                )
+            }.orEmpty()
+
+            return ArchiveInspectionCore(
+                format = detectedFormat,
+                metadata = metadata,
+                selection = selection,
+                obbFiles = obbs,
+                entries = entries,
+                entryByLowerName = entryByName
+            )
+        }
     }
 }
