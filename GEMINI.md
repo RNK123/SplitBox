@@ -4,6 +4,8 @@ Lightweight Android (Kotlin + Jetpack Compose, AGP 9.2.1) split-APK / app-bundle
 
 ## Commands (wrap heavy runs with `bg-build`, max 4 jobs)
 - Unit tests: `JAVA_HOME=/home/eren/.gemini/antigravity/scratch/.toolchain/jdk-21 bg-build ./gradlew testDebugUnitTest`
+- Android Lint: `JAVA_HOME=/home/eren/.gemini/antigravity/scratch/.toolchain/jdk-21 bg-build ./gradlew lintDebug`
+- Diagnostics (adb): `./scripts/read-logs.sh` (`files/diagnostics.log`)
 - Debug APK: `JAVA_HOME=/home/eren/.gemini/antigravity/scratch/.toolchain/jdk-21 bg-build ./gradlew assembleDebug`
 
 ## Architecture

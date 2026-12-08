@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.lifecycle.lifecycleScope
+import com.splitbox.installer.core.DiagnosticLog
 import com.splitbox.installer.core.InstallEvent
 import com.splitbox.installer.core.InstallSessionBus
 import com.splitbox.installer.ui.MainViewModel
@@ -22,6 +23,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagnosticLog.install(applicationContext)
         enableEdgeToEdge()
 
         lifecycleScope.launch {
