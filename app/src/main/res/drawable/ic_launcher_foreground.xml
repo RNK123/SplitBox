@@ -1,24 +1,59 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Couche inférieure (bundle) -->
-    <path
-        android:fillColor="#22D3EE"
-        android:fillAlpha="0.35"
-        android:pathData="M54,78 L26,64 L54,50 L82,64 Z" />
-    <!-- Couche intermédiaire -->
-    <path
-        android:fillColor="#38BDF8"
-        android:fillAlpha="0.7"
-        android:pathData="M54,67 L26,53 L54,39 L82,53 Z" />
-    <!-- Couche supérieure -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,56 L26,42 L54,28 L82,42 Z" />
-    <!-- Flèche d'installation -->
-    <path
-        android:fillColor="#1E1B4B"
-        android:pathData="M50,35 L58,35 L58,42 L63,42 L54,50 L45,42 L50,42 Z" />
+    <group
+        android:translateX="12"
+        android:translateY="12"
+        android:scaleX="0.65625"
+        android:scaleY="0.65625">
+        <!-- Floating top split-APK cap -->
+        <path android:pathData="M64,20 L98,38 L64,56 L30,38 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="30"
+                    android:startY="20"
+                    android:endX="98"
+                    android:endY="56"
+                    android:startColor="#38BDF8"
+                    android:endColor="#818CF8" />
+            </aapt:attr>
+        </path>
+        <!-- Left split block -->
+        <path android:pathData="M28,46 L60,63 L60,101 L28,84 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28"
+                    android:startY="46"
+                    android:endX="60"
+                    android:endY="101"
+                    android:startColor="#6366F1"
+                    android:endColor="#4338CA" />
+            </aapt:attr>
+        </path>
+        <!-- Right split block -->
+        <path android:pathData="M68,63 L100,46 L100,84 L68,101 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="68"
+                    android:startY="46"
+                    android:endX="100"
+                    android:endY="101"
+                    android:startColor="#34D399"
+                    android:endColor="#059669" />
+            </aapt:attr>
+        </path>
+        <!-- Install chevron accent on top cap -->
+        <path
+            android:pathData="M55,36 L64,43 L73,36"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="3.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
 </vector>
