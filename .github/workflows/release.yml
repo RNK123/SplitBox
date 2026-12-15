@@ -1,0 +1,238 @@
+name: Release SplitBox (Android APK)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version sans préfixe v (laisser vide = incrément automatique)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Publier comme pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SHOULD_RELEASE="true"
+          PRERELEASE="false"
+          RAW_VER=""
+          TAG=""
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            RAW_VER="${{ inputs.version }}"
+            RAW_VER="${RAW_VER#v}"
+            TAG="v${RAW_VER}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            RAW_VER="${TAG#v}"
+            if [[ "$RAW_VER" == *-* ]]; then
+              PRERELEASE="true"
+            fi
+          else
+            HEAD_MSG="$(git log -1 --pretty=%B)"
+            if [[ "${{ github.event_name }}" == "push" ]]; then
+              if grep -qiE '\[(skip release|no release|release skip|skip ci)\]' <<< "$HEAD_MSG"; then
+                echo "Skipping release: commit message requests skip."
+                SHOULD_RELEASE="false"
+              elif [[ -n "$(git tag --points-at HEAD 'v*')" ]]; then
+                echo "Skipping release: HEAD already tagged ($(git tag --points-at HEAD 'v*' | tr '\n' ' '))."
+                SHOULD_RELEASE="false"
+              fi
+            fi
+
+            LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+
+            if [[ "$SHOULD_RELEASE" == "true" && "${{ github.event_name }}" == "push" && -n "$LAST_TAG" ]]; then
+              CHANGED="$(git diff --name-only "${LAST_TAG}..HEAD" -- app/ build.gradle settings.gradle gradle.properties gradle/ .github/workflows/release.yml || true)"
+              if [[ -z "$CHANGED" ]]; then
+                echo "Skipping release: no app/build changes since ${LAST_TAG}."
+                SHOULD_RELEASE="false"
+              fi
+            fi
+
+            if [[ "$SHOULD_RELEASE" == "true" ]]; then
+              if [[ -z "$LAST_TAG" ]]; then
+                RAW_VER="1.0.0"
+              else
+                BASE_LAST="${LAST_TAG#v}"
+                BASE_LAST="${BASE_LAST%%-*}"
+                IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_LAST"
+                MAJOR="${MAJOR:-1}"
+                MINOR="${MINOR:-0}"
+                PATCH="${PATCH:-0}"
+
+                LOG_BODY="$(git log --format=%B "${LAST_TAG}..HEAD")"
+                LOG_SUBJ="$(git log --format=%s "${LAST_TAG}..HEAD")"
+
+                if grep -qE 'BREAKING CHANGE|^[a-zA-Z]+(\([^)]+\))?!:' <<< "$LOG_BODY"; then
+                  MAJOR=$(( MAJOR + 1 ))
+                  MINOR=0
+                  PATCH=0
+                elif grep -qE '^feat(\([^)]+\))?:' <<< "$LOG_SUBJ"; then
+                  MINOR=$(( MINOR + 1 ))
+                  PATCH=0
+                else
+                  PATCH=$(( PATCH + 1 ))
+                fi
+                RAW_VER="${MAJOR}.${MINOR}.${PATCH}"
+                while git rev-parse -q --verify "refs/tags/v${RAW_VER}" >/dev/null; do
+                  PATCH=$(( PATCH + 1 ))
+                  RAW_VER="${MAJOR}.${MINOR}.${PATCH}"
+                done
+              fi
+              TAG="v${RAW_VER}"
+              if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+                PRERELEASE="${{ inputs.prerelease }}"
+              fi
+            fi
+          fi
+
+          VERSION_CODE=1
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            BASE_VER="${RAW_VER%%-*}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
+            MAJOR="${MAJOR:-1}"
+            MINOR="${MINOR:-0}"
+            PATCH="${PATCH:-0}"
+            if [[ "$MAJOR" =~ ^[0-9]+$ && "$MINOR" =~ ^[0-9]+$ && "$PATCH" =~ ^[0-9]+$ ]]; then
+              VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+            else
+              VERSION_CODE="${{ github.run_number }}"
+            fi
+            if (( VERSION_CODE < 1 )); then
+              VERSION_CODE=1
+            fi
+            echo "Resolved release: tag=${TAG} version=${RAW_VER} versionCode=${VERSION_CODE} prerelease=${PRERELEASE}"
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: Android APK (Release)
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode optional release keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/splitbox-release.keystore"
+            echo "keystore_path=${{ runner.temp }}/splitbox-release.keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; APK will use an ephemeral debug keystore."
+          fi
+
+      - name: Run unit tests and build Release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --max-workers=4 \
+            -PappVersionName="${{ needs.version.outputs.version }}" \
+            -PappVersionCode="${{ needs.version.outputs.version_code }}" \
+            testDebugUnitTest assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/release/SplitBox-release.apk \
+            "dist/SplitBox-${{ needs.version.outputs.version }}-android.apk"
+          ls -lh dist/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/SplitBox-*-android.apk
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, android]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum SplitBox-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: SplitBox ${{ needs.version.outputs.tag }}
+          prerelease: ${{ needs.version.outputs.prerelease }}
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          body: |
+            ## Installation Android (APK)
+            Téléchargez et installez `SplitBox-${{ needs.version.outputs.version }}-android.apk` (Android 9+ / API 28+).
+          files: |
+            release-assets/SplitBox-*
+            release-assets/SHA256SUMS.txt
