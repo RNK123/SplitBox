@@ -19,10 +19,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,10 +61,12 @@ import com.splitbox.installer.model.VersionComparison
 @Composable
 fun InstallSheet(
     state: InstallState,
+    sourceFileDeleted: Boolean = false,
     onToggleSplit: (String) -> Unit,
     onSelectAuto: () -> Unit,
     onSelectAll: () -> Unit,
     onInstall: () -> Unit,
+    onDeleteSourceFile: (InspectedPackage) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (state is InstallState.Idle) return
@@ -91,7 +96,12 @@ fun InstallSheet(
                 )
                 is InstallState.Installing -> InstallingContent(state)
                 is InstallState.AwaitingConfirmation -> AwaitingConfirmationContent(state.pkg)
-                is InstallState.Success -> SuccessContent(state, onDismiss)
+                is InstallState.Success -> SuccessContent(
+                    state = state,
+                    sourceFileDeleted = sourceFileDeleted,
+                    onDeleteSourceFile = { onDeleteSourceFile(state.pkg) },
+                    onDismiss = onDismiss
+                )
                 is InstallState.Error -> ErrorContent(state, onRetry = onInstall, onDismiss = onDismiss)
                 InstallState.Idle -> Unit
             }
@@ -136,6 +146,23 @@ private fun ReadyContent(
     onDismiss: () -> Unit
 ) {
     var showSplits by remember { mutableStateOf(false) }
+    val iconImageBitmap = remember(pkg.iconBitmap) { pkg.iconBitmap?.asImageBitmap() }
+    val selectedSizeBytes = pkg.selectedSizeBytes
+    val versionLine = remember(pkg.versionName, pkg.versionCode, selectedSizeBytes) {
+        buildString {
+            pkg.versionName?.let { append("v$it") }
+            pkg.versionCode?.let {
+                if (isNotEmpty()) append(" ")
+                append("($it)")
+            }
+            if (isNotEmpty()) append(" · ")
+            append(formatFileSize(selectedSizeBytes))
+        }
+    }
+    val obbSummary = remember(pkg.obbFiles) {
+        if (pkg.obbFiles.isEmpty()) null
+        else "${pkg.obbFiles.size} fichier(s) OBB inclus (${formatFileSize(pkg.obbFiles.sumOf { it.sizeBytes })})"
+    }
 
     // En-tête app
     Row(
@@ -143,9 +170,9 @@ private fun ReadyContent(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        if (pkg.iconBitmap != null) {
+        if (iconImageBitmap != null) {
             Image(
-                bitmap = pkg.iconBitmap.asImageBitmap(),
+                bitmap = iconImageBitmap,
                 contentDescription = pkg.appName,
                 modifier = Modifier
                     .size(56.dp)
@@ -192,15 +219,6 @@ private fun ReadyContent(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            val versionLine = buildString {
-                pkg.versionName?.let { append("v$it") }
-                pkg.versionCode?.let {
-                    if (isNotEmpty()) append(" ")
-                    append("($it)")
-                }
-                if (isNotEmpty()) append(" · ")
-                append(formatFileSize(pkg.selectedSizeBytes))
-            }
             Text(
                 text = versionLine,
                 style = MaterialTheme.typography.labelMedium,
@@ -232,7 +250,7 @@ private fun ReadyContent(
         )
     }
 
-    if (pkg.obbFiles.isNotEmpty()) {
+    if (obbSummary != null) {
         Spacer(modifier = Modifier.height(8.dp))
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -240,7 +258,7 @@ private fun ReadyContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "${pkg.obbFiles.size} fichier(s) OBB inclus (${formatFileSize(pkg.obbFiles.sumOf { it.sizeBytes })})",
+                text = obbSummary,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
             )
@@ -314,7 +332,11 @@ private fun ReadyContent(
                         .fillMaxWidth()
                         .heightIn(max = 220.dp)
                 ) {
-                    items(pkg.splits, key = { it.entryPath }) { split ->
+                    items(
+                        items = pkg.splits,
+                        key = { it.entryPath },
+                        contentType = { "split_row" }
+                    ) { split ->
                         SplitRow(split = split, onToggle = { onToggleSplit(split.entryPath) })
                     }
                 }
@@ -346,6 +368,9 @@ private fun ReadyContent(
 
 @Composable
 private fun SplitRow(split: SplitApkEntry, onToggle: () -> Unit) {
+    val metaText = remember(split.category, split.sizeBytes) {
+        "${split.category.label} · ${formatFileSize(split.sizeBytes)}"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -367,7 +392,7 @@ private fun SplitRow(split: SplitApkEntry, onToggle: () -> Unit) {
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "${split.category.label} · ${formatFileSize(split.sizeBytes)}",
+                text = metaText,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -460,8 +485,15 @@ private fun AwaitingConfirmationContent(pkg: InspectedPackage) {
 }
 
 @Composable
-private fun SuccessContent(state: InstallState.Success, onDismiss: () -> Unit) {
+private fun SuccessContent(
+    state: InstallState.Success,
+    sourceFileDeleted: Boolean,
+    onDeleteSourceFile: () -> Unit,
+    onDismiss: () -> Unit
+) {
     val context = LocalContext.current
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    val sourceSizeText = remember(state.pkg.fileSizeBytes) { formatFileSize(state.pkg.fileSizeBytes) }
     val launchIntent = remember(state.installedPackageName) {
         state.installedPackageName?.let {
             context.packageManager.getLaunchIntentForPackage(it)?.apply {
@@ -506,7 +538,58 @@ private fun SuccessContent(state: InstallState.Success, onDismiss: () -> Unit) {
                 )
             }
         }
-        Spacer(modifier = Modifier.height(4.dp))
+
+        if (sourceFileDeleted) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_check_circle),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Fichier supprimé",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            FilledTonalButton(
+                onClick = { showDeleteConfirm = true },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_delete),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (state.pkg.fileSizeBytes > 0L) {
+                        "Supprimer l'APK source ($sourceSizeText)"
+                    } else {
+                        "Supprimer l'APK source"
+                    }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(2.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -529,6 +612,54 @@ private fun SuccessContent(state: InstallState.Success, onDismiss: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            icon = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_delete),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Supprimer le fichier source ?", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = state.pkg.fileName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "L'application restera installée. Le fichier source ($sourceSizeText) sera définitivement supprimé.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeleteSourceFile()
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text("Supprimer", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Annuler")
+                }
+            }
+        )
     }
 }
 

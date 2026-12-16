@@ -4,10 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,12 +16,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
@@ -38,12 +37,14 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,27 +59,56 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.splitbox.installer.BuildConfig
 import com.splitbox.installer.R
 import com.splitbox.installer.model.BundleFormat
 import com.splitbox.installer.model.DiscoveredFile
-import com.splitbox.installer.model.HistoryEntry
+import com.splitbox.installer.model.UpdateUiState
+import com.splitbox.installer.ui.components.DeleteBatchFilesDialog
+import com.splitbox.installer.ui.components.DeleteSingleFileDialog
+import com.splitbox.installer.ui.components.DiscoveredFileRow
 import com.splitbox.installer.ui.components.FormatBadge
+import com.splitbox.installer.ui.components.HistoryTab
 import com.splitbox.installer.ui.components.InstallSheet
-import com.splitbox.installer.ui.components.formatFileSize
+import com.splitbox.installer.ui.components.SelectionActionBar
+import com.splitbox.installer.ui.components.UpdateAvailableBanner
+import com.splitbox.installer.ui.components.UpdateSheet
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SplitBoxApp(viewModel: MainViewModel) {
+fun SplitBoxApp(
+    viewModel: MainViewModel,
+    onRequestLegacyStoragePermission: () -> Unit = {}
+) {
     val context = LocalContext.current
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
     val installState by viewModel.installState.collectAsState()
     val canInstall by viewModel.canInstallPackages.collectAsState()
     val hasStorage by viewModel.hasStorageAccess.collectAsState()
-    val files by viewModel.discoveredFiles.collectAsState()
+    val allFiles by viewModel.discoveredFiles.collectAsState()
+    val filteredFiles by viewModel.filteredFiles.collectAsState()
+    val formatCounts by viewModel.formatCounts.collectAsState()
     val isScanning by viewModel.isScanning.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
+    val searchQuery by viewModel.searchQuery.collectAsState()
     val history by viewModel.history.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    val showUpdateSheet by viewModel.showUpdateSheet.collectAsState()
+    val selectedPaths by viewModel.selectedPaths.collectAsState()
+    val isSelectionMode by viewModel.isSelectionMode.collectAsState()
+    val snackbarMessage by viewModel.snackbarMessage.collectAsState()
+    val sourceFileDeleted by viewModel.sourceFileDeleted.collectAsState()
+
+    var pendingSingleDelete by remember { mutableStateOf<DiscoveredFile?>(null) }
+    var showBatchDeleteDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(snackbarMessage) {
+        val msg = snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.consumeSnackbar()
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -88,28 +118,45 @@ fun SplitBoxApp(viewModel: MainViewModel) {
         }
     }
 
+    val hasUpdateBadge = updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall
+    val selectedTotalBytes = remember(allFiles, selectedPaths) {
+        if (selectedPaths.isEmpty()) 0L
+        else allFiles.sumOf { if (it.path in selectedPaths) it.sizeBytes else 0L }
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Column {
                         Text(
                             text = "SplitBox",
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(20.dp)
+                        val abi = viewModel.deviceProfile.supportedAbis.firstOrNull() ?: "arm64"
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} · $abi · Android ${viewModel.deviceProfile.androidRelease}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { viewModel.openUpdateSheet() }) {
+                        BadgedBox(
+                            badge = {
+                                if (hasUpdateBadge) {
+                                    Badge()
+                                }
+                            }
                         ) {
-                            val abi = viewModel.deviceProfile.supportedAbis.firstOrNull() ?: "arm64"
-                            Text(
-                                text = "$abi · Android ${viewModel.deviceProfile.androidRelease}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            Icon(
+                                painter = painterResource(R.drawable.ic_system_update),
+                                contentDescription = "Mises à jour"
                             )
                         }
                     }
@@ -143,8 +190,15 @@ fun SplitBoxApp(viewModel: MainViewModel) {
                     canInstall = canInstall,
                     hasStorage = hasStorage,
                     isScanning = isScanning,
-                    files = files,
+                    totalFilesCount = allFiles.size,
+                    filteredFiles = filteredFiles,
+                    formatCounts = formatCounts,
                     selectedFilter = selectedFilter,
+                    searchQuery = searchQuery,
+                    updateState = updateState,
+                    isSelectionMode = isSelectionMode,
+                    selectedPaths = selectedPaths,
+                    selectedTotalBytes = selectedTotalBytes,
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
                     onGrantInstall = {
                         val intent = Intent(
@@ -160,11 +214,22 @@ fun SplitBoxApp(viewModel: MainViewModel) {
                                 Uri.parse("package:${context.packageName}")
                             )
                             context.startActivity(intent)
+                        } else {
+                            onRequestLegacyStoragePermission()
                         }
                     },
                     onRefreshScan = { viewModel.scanStorage() },
                     onSelectFilter = { viewModel.setFilter(it) },
-                    onOpenFile = { viewModel.openPackageUri(Uri.parse(it.uriString)) }
+                    onSearchQueryChange = { viewModel.setSearchQuery(it) },
+                    onOpenFile = { viewModel.openPackageUri(Uri.parse(it.uriString)) },
+                    onOpenUpdateSheet = { viewModel.openUpdateSheet() },
+                    onDismissUpdate = { viewModel.dismissUpdate(it) },
+                    onRequestDeleteSingle = { pendingSingleDelete = it },
+                    onToggleSelectionMode = { viewModel.toggleSelectionMode() },
+                    onToggleFileSelection = { viewModel.toggleFileSelection(it) },
+                    onSelectAllVisible = { viewModel.selectAllVisible() },
+                    onClearSelection = { viewModel.clearSelection() },
+                    onRequestBatchDelete = { showBatchDeleteDialog = true }
                 )
             } else {
                 HistoryTab(
@@ -182,12 +247,48 @@ fun SplitBoxApp(viewModel: MainViewModel) {
         }
     }
 
+    pendingSingleDelete?.let { fileToDelete ->
+        DeleteSingleFileDialog(
+            file = fileToDelete,
+            onConfirm = {
+                pendingSingleDelete = null
+                viewModel.deleteDiscoveredFile(fileToDelete)
+            },
+            onDismiss = { pendingSingleDelete = null }
+        )
+    }
+
+    if (showBatchDeleteDialog && selectedPaths.isNotEmpty()) {
+        DeleteBatchFilesDialog(
+            count = selectedPaths.size,
+            totalBytes = selectedTotalBytes,
+            onConfirm = {
+                showBatchDeleteDialog = false
+                viewModel.deleteSelectedFiles()
+            },
+            onDismiss = { showBatchDeleteDialog = false }
+        )
+    }
+
+    UpdateSheet(
+        visible = showUpdateSheet,
+        state = updateState,
+        onCheckAgain = { viewModel.checkForUpdates(manual = true) },
+        onStartDownload = { viewModel.startUpdateDownload() },
+        onCancelDownload = { viewModel.cancelUpdateDownload() },
+        onInstallNow = { viewModel.installDownloadedUpdate() },
+        onDismissVersion = { viewModel.dismissUpdate(it) },
+        onClose = { viewModel.closeUpdateSheet() }
+    )
+
     InstallSheet(
         state = installState,
+        sourceFileDeleted = sourceFileDeleted,
         onToggleSplit = { viewModel.toggleSplit(it) },
         onSelectAuto = { viewModel.selectAutoSplits() },
         onSelectAll = { viewModel.selectAllSplits() },
         onInstall = { viewModel.startInstall() },
+        onDeleteSourceFile = { viewModel.deleteInstalledPackageFile(it) },
         onDismiss = { viewModel.dismissSheet() }
     )
 }
@@ -198,23 +299,31 @@ private fun InstallerTab(
     canInstall: Boolean,
     hasStorage: Boolean,
     isScanning: Boolean,
-    files: List<DiscoveredFile>,
+    totalFilesCount: Int,
+    filteredFiles: List<DiscoveredFile>,
+    formatCounts: Map<BundleFormat, Int>,
     selectedFilter: BundleFormat?,
+    searchQuery: String,
+    updateState: UpdateUiState,
+    isSelectionMode: Boolean,
+    selectedPaths: Set<String>,
+    selectedTotalBytes: Long,
     onPickFile: () -> Unit,
     onGrantInstall: () -> Unit,
     onGrantStorage: () -> Unit,
     onRefreshScan: () -> Unit,
     onSelectFilter: (BundleFormat?) -> Unit,
-    onOpenFile: (DiscoveredFile) -> Unit
+    onSearchQueryChange: (String) -> Unit,
+    onOpenFile: (DiscoveredFile) -> Unit,
+    onOpenUpdateSheet: () -> Unit,
+    onDismissUpdate: (String) -> Unit,
+    onRequestDeleteSingle: (DiscoveredFile) -> Unit,
+    onToggleSelectionMode: () -> Unit,
+    onToggleFileSelection: (String) -> Unit,
+    onSelectAllVisible: () -> Unit,
+    onClearSelection: () -> Unit,
+    onRequestBatchDelete: () -> Unit
 ) {
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-
-    val filteredFiles = remember(files, selectedFilter, searchQuery) {
-        val byFormat = if (selectedFilter == null) files else files.filter { it.format == selectedFilter }
-        val q = searchQuery.trim()
-        if (q.isEmpty()) byFormat else byFormat.filter { it.name.contains(q, ignoreCase = true) }
-    }
-
     PullToRefreshBox(
         isRefreshing = isScanning && hasStorage,
         onRefresh = { if (hasStorage) onRefreshScan() },
@@ -225,8 +334,18 @@ private fun InstallerTab(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (updateState is UpdateUiState.Available) {
+                item(key = "update_banner", contentType = "update_banner") {
+                    UpdateAvailableBanner(
+                        info = updateState.info,
+                        onUpdateClick = onOpenUpdateSheet,
+                        onDismissClick = { onDismissUpdate(updateState.info.versionName) }
+                    )
+                }
+            }
+
             if (!canInstall) {
-                item {
+                item(key = "perm_install", contentType = "permission_card") {
                     ElevatedCard(
                         colors = CardDefaults.elevatedCardColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer
@@ -264,7 +383,7 @@ private fun InstallerTab(
                 }
             }
 
-            item {
+            item(key = "picker_card", contentType = "picker_card") {
                 ElevatedCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp)
@@ -305,28 +424,51 @@ private fun InstallerTab(
                 }
             }
 
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    val countSuffix = if (hasStorage && files.isNotEmpty()) " (${filteredFiles.size})" else ""
-                    Text(
-                        text = "Fichiers détectés$countSuffix",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+            item(key = "files_header", contentType = "files_header") {
+                if (isSelectionMode) {
+                    SelectionActionBar(
+                        selectedCount = selectedPaths.size,
+                        selectedTotalBytes = selectedTotalBytes,
+                        onSelectAll = onSelectAllVisible,
+                        onCancel = onClearSelection,
+                        onDeleteSelected = onRequestBatchDelete
                     )
-                    if (hasStorage) {
-                        IconButton(onClick = onRefreshScan) {
-                            Icon(painterResource(R.drawable.ic_refresh), contentDescription = "Actualiser")
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        val countSuffix = if (hasStorage && totalFilesCount > 0) " (${filteredFiles.size})" else ""
+                        Text(
+                            text = "Fichiers détectés$countSuffix",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (hasStorage) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (totalFilesCount > 0) {
+                                    IconButton(onClick = onToggleSelectionMode) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_select_all),
+                                            contentDescription = "Sélectionner"
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = onRefreshScan) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_refresh),
+                                        contentDescription = "Actualiser"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if (!hasStorage) {
-                item {
+                item(key = "perm_storage", contentType = "permission_card") {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(14.dp),
@@ -344,7 +486,7 @@ private fun InstallerTab(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Optionnel : permet de lister vos APK/XAPK/APKM directement ici.",
+                                    text = "Optionnel : permet de lister et nettoyer vos APK/XAPK/APKM directement ici.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -356,18 +498,18 @@ private fun InstallerTab(
                     }
                 }
             } else {
-                if (files.size > 3) {
-                    item {
+                if (totalFilesCount > 3) {
+                    item(key = "search_bar", contentType = "search_bar") {
                         OutlinedTextField(
                             value = searchQuery,
-                            onValueChange = { searchQuery = it },
+                            onValueChange = onSearchQueryChange,
                             placeholder = { Text("Rechercher un fichier…") },
                             leadingIcon = {
                                 Icon(painterResource(R.drawable.ic_search), contentDescription = null)
                             },
                             trailingIcon = {
                                 if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }) {
+                                    IconButton(onClick = { onSearchQueryChange("") }) {
                                         Icon(painterResource(R.drawable.ic_close), contentDescription = "Effacer")
                                     }
                                 }
@@ -379,7 +521,7 @@ private fun InstallerTab(
                     }
                 }
 
-                item {
+                item(key = "filter_chips", contentType = "filter_chips") {
                     val filterOptions = remember {
                         listOf(
                             null to "Tous",
@@ -390,24 +532,29 @@ private fun InstallerTab(
                         )
                     }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(filterOptions) { (fmt, label) ->
+                        items(
+                            items = filterOptions,
+                            key = { (fmt, _) -> fmt?.name ?: "ALL" }
+                        ) { (fmt, label) ->
+                            val count = if (fmt == null) totalFilesCount else (formatCounts[fmt] ?: 0)
+                            val chipLabel = if (count > 0) "$label ($count)" else label
                             FilterChip(
                                 selected = selectedFilter == fmt,
                                 onClick = { onSelectFilter(fmt) },
-                                label = { Text(label) }
+                                label = { Text(chipLabel) }
                             )
                         }
                     }
                 }
 
-                if (isScanning && files.isEmpty()) {
-                    item {
+                if (isScanning && totalFilesCount == 0) {
+                    item(key = "scan_progress", contentType = "progress") {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
 
                 if (filteredFiles.isEmpty() && !isScanning) {
-                    item {
+                    item(key = "empty_files", contentType = "empty_state") {
                         Text(
                             text = if (searchQuery.isNotBlank()) {
                                 "Aucun résultat pour « $searchQuery »."
@@ -420,151 +567,26 @@ private fun InstallerTab(
                         )
                     }
                 } else {
-                    items(filteredFiles, key = { it.path }) { file ->
-                        DiscoveredFileRow(file = file, onClick = { onOpenFile(file) })
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DiscoveredFileRow(file: DiscoveredFile, onClick: () -> Unit) {
-    val relTime = remember(file.lastModified) {
-        DateUtils.getRelativeTimeSpanString(
-            file.lastModified,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS
-        ).toString()
-    }
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            FormatBadge(file.format)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = file.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${file.parentFolder} · ${formatFileSize(file.sizeBytes)} · $relTime",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HistoryTab(
-    history: List<HistoryEntry>,
-    onClear: () -> Unit,
-    onReinstall: (String) -> Unit,
-    onOpenPackage: (String) -> Unit
-) {
-    if (history.isEmpty()) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "Aucune installation récente.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        return
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Installations récentes",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                TextButton(onClick = onClear) {
-                    Icon(painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Effacer")
-                }
-            }
-        }
-
-        items(history, key = { it.id }) { entry ->
-            ElevatedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        painter = painterResource(if (entry.success) R.drawable.ic_check_circle else R.drawable.ic_error),
-                        contentDescription = null,
-                        tint = if (entry.success) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = entry.appName,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    items(
+                        items = filteredFiles,
+                        key = { it.path },
+                        contentType = { "discovered_file" }
+                    ) { file ->
+                        val isSelected = isSelectionMode && file.path in selectedPaths
+                        DiscoveredFileRow(
+                            file = file,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    onToggleFileSelection(file.path)
+                                } else {
+                                    onOpenFile(file)
+                                }
+                            },
+                            onLongClick = { onToggleFileSelection(file.path) },
+                            onDeleteClick = { onRequestDeleteSingle(file) }
                         )
-                        val meta = buildString {
-                            append(entry.format)
-                            entry.versionName?.let { append(" · v$it") }
-                            if (!entry.success && !entry.errorSummary.isNullOrBlank()) {
-                                append(" · ${entry.errorSummary}")
-                            }
-                        }
-                        Text(
-                            text = meta,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (entry.success && entry.packageName != null) {
-                        TextButton(onClick = { onOpenPackage(entry.packageName) }) {
-                            Text("Ouvrir")
-                        }
-                    } else if (entry.uriString.isNotBlank()) {
-                        TextButton(onClick = { onReinstall(entry.uriString) }) {
-                            Text("Réessayer")
-                        }
                     }
                 }
             }
