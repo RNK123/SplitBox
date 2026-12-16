@@ -3,6 +3,7 @@ package com.splitbox.installer.core
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -12,11 +13,14 @@ import com.splitbox.installer.model.BatchDeleteResult
 import com.splitbox.installer.model.BundleFormat
 import com.splitbox.installer.model.DiscoveredFile
 import com.splitbox.installer.model.FileDeleteResult
+import com.splitbox.installer.model.FileRenameResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.util.UUID
 
 object StorageScanner {
 
@@ -24,6 +28,9 @@ object StorageScanner {
         "Android", "DCIM", "Pictures", "Movies", "Music", "Podcasts",
         "Ringtones", "Alarms", "Notifications", "Recordings", "Audiobooks"
     )
+
+    private const val MAX_FILENAME_BYTES = 255
+    private val FORBIDDEN_NAME_CHARS = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
 
     fun hasStoragePermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -128,6 +135,292 @@ object StorageScanner {
         expectedSizeBytes: Long = 0L
     ): FileDeleteResult = withContext(Dispatchers.IO) {
         deleteUriInternal(context, uriString, displayName, expectedSizeBytes)
+    }
+
+    suspend fun renameFile(
+        context: Context,
+        file: DiscoveredFile,
+        newNameInput: String
+    ): FileRenameResult = withContext(Dispatchers.IO) {
+        val targetName = buildTargetFileName(file.name, newNameInput)
+        if (file.path.isNotBlank() && !file.uriString.startsWith("content://", ignoreCase = true)) {
+            val local = renameLocalFile(File(file.path), targetName)
+            if (local.renamed) {
+                val newFile = File(local.newPath)
+                runCatching {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(local.oldPath, local.newPath),
+                        null,
+                        null
+                    )
+                }
+                local.copy(newUriString = Uri.fromFile(newFile).toString())
+            } else {
+                local
+            }
+        } else {
+            renameContentUriInternal(context, file, targetName)
+        }
+    }
+
+    fun splitFileName(fileName: String): Pair<String, String> {
+        val dot = fileName.lastIndexOf('.')
+        return if (dot > 0 && dot < fileName.length - 1) {
+            fileName.substring(0, dot) to fileName.substring(dot)
+        } else {
+            fileName to ""
+        }
+    }
+
+    fun buildTargetFileName(currentName: String, rawBaseInput: String): String {
+        val trimmed = rawBaseInput.trim()
+        val (_, extension) = splitFileName(currentName)
+        if (extension.isEmpty()) return trimmed
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.endsWith(extension, ignoreCase = true) && trimmed.length > extension.length) {
+            trimmed.substring(0, trimmed.length - extension.length) + extension
+        } else {
+            trimmed + extension
+        }
+    }
+
+    fun validateFileName(newName: String, currentName: String? = null): String? {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) {
+            return "Le nom du fichier ne peut pas être vide."
+        }
+        val (base, _) = splitFileName(trimmed)
+        if (base.isBlank()) {
+            return "Le nom du fichier ne peut pas être vide."
+        }
+        if (trimmed.startsWith(".")) {
+            return "Le nom ne peut pas commencer par un point."
+        }
+        if (trimmed == "." || trimmed == "..") {
+            return "Nom de fichier invalide."
+        }
+        for (ch in trimmed) {
+            if (ch.code < 32 || ch in FORBIDDEN_NAME_CHARS) {
+                return "Le nom contient des caractères non autorisés."
+            }
+        }
+        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_FILENAME_BYTES) {
+            return "Le nom du fichier est trop long."
+        }
+        if (currentName != null && trimmed == currentName) {
+            return "Le nouveau nom est identique à l'actuel."
+        }
+        return null
+    }
+
+    internal fun renameLocalFile(file: File, newName: String): FileRenameResult {
+        val oldPath = file.absolutePath
+        val trimmedName = newName.trim()
+        val validationError = validateFileName(trimmedName, currentName = file.name)
+        if (validationError != null) {
+            return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = BundleFormat.fromFileName(file.name),
+                renamed = false,
+                error = validationError
+            )
+        }
+        if (!file.exists()) {
+            return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = BundleFormat.fromFileName(file.name),
+                renamed = false,
+                error = "Le fichier n'existe plus."
+            )
+        }
+        if (file.isDirectory) {
+            return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = null,
+                renamed = false,
+                error = "Impossible de renommer un dossier."
+            )
+        }
+        if (!file.isFile) {
+            return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = null,
+                renamed = false,
+                error = "Cet élément n'est pas un fichier renommable."
+            )
+        }
+        val parent = file.parentFile
+            ?: return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = BundleFormat.fromFileName(file.name),
+                renamed = false,
+                error = "Dossier parent introuvable."
+            )
+
+        val target = File(parent, trimmedName)
+        val samePhysicalFile = if (target.exists()) {
+            runCatching { Files.isSameFile(file.toPath(), target.toPath()) }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (target.exists() && !samePhysicalFile) {
+            return FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = BundleFormat.fromFileName(file.name),
+                renamed = false,
+                error = "Un fichier nommé « $trimmedName » existe déjà dans ce dossier."
+            )
+        }
+
+        return try {
+            val success = if (samePhysicalFile) {
+                val temp = File(parent, ".splitbox_rename_${UUID.randomUUID()}.tmp")
+                if (!file.renameTo(temp)) {
+                    false
+                } else if (temp.renameTo(target)) {
+                    true
+                } else {
+                    temp.renameTo(file)
+                    false
+                }
+            } else {
+                file.renameTo(target)
+            }
+
+            if (success) {
+                FileRenameResult(
+                    oldPath = oldPath,
+                    newPath = target.absolutePath,
+                    newName = target.name,
+                    newUriString = "",
+                    newFormat = BundleFormat.fromFileName(target.name),
+                    renamed = true,
+                    error = null
+                )
+            } else {
+                FileRenameResult(
+                    oldPath = oldPath,
+                    newPath = oldPath,
+                    newName = file.name,
+                    newUriString = "",
+                    newFormat = BundleFormat.fromFileName(file.name),
+                    renamed = false,
+                    error = "Renommage refusé par le système (vérifiez l'accès au stockage)."
+                )
+            }
+        } catch (_: SecurityException) {
+            FileRenameResult(
+                oldPath = oldPath,
+                newPath = oldPath,
+                newName = file.name,
+                newUriString = "",
+                newFormat = BundleFormat.fromFileName(file.name),
+                renamed = false,
+                error = "Permission refusée pour renommer ce fichier."
+            )
+        }
+    }
+
+    private fun renameContentUriInternal(
+        context: Context,
+        file: DiscoveredFile,
+        newName: String
+    ): FileRenameResult {
+        val validationError = validateFileName(newName, currentName = file.name)
+        if (validationError != null) {
+            return FileRenameResult(
+                oldPath = file.path,
+                newPath = file.path,
+                newName = file.name,
+                newUriString = file.uriString,
+                newFormat = file.format,
+                renamed = false,
+                error = validationError
+            )
+        }
+        val uri = runCatching { Uri.parse(file.uriString) }.getOrNull()
+            ?: return FileRenameResult(
+                oldPath = file.path,
+                newPath = file.path,
+                newName = file.name,
+                newUriString = file.uriString,
+                newFormat = file.format,
+                renamed = false,
+                error = "URI de fichier invalide."
+            )
+        return try {
+            val renamedUri = DocumentsContract.renameDocument(context.contentResolver, uri, newName)
+            if (renamedUri != null) {
+                FileRenameResult(
+                    oldPath = file.path,
+                    newPath = renamedUri.path ?: file.path,
+                    newName = newName,
+                    newUriString = renamedUri.toString(),
+                    newFormat = BundleFormat.fromFileName(newName),
+                    renamed = true,
+                    error = null
+                )
+            } else {
+                FileRenameResult(
+                    oldPath = file.path,
+                    newPath = file.path,
+                    newName = file.name,
+                    newUriString = file.uriString,
+                    newFormat = file.format,
+                    renamed = false,
+                    error = "Impossible de renommer ce fichier via le fournisseur de contenu."
+                )
+            }
+        } catch (_: SecurityException) {
+            FileRenameResult(
+                oldPath = file.path,
+                newPath = file.path,
+                newName = file.name,
+                newUriString = file.uriString,
+                newFormat = file.format,
+                renamed = false,
+                error = "Permission refusée pour renommer ce fichier."
+            )
+        } catch (_: UnsupportedOperationException) {
+            FileRenameResult(
+                oldPath = file.path,
+                newPath = file.path,
+                newName = file.name,
+                newUriString = file.uriString,
+                newFormat = file.format,
+                renamed = false,
+                error = "Le renommage n'est pas pris en charge pour cette source."
+            )
+        } catch (e: Exception) {
+            FileRenameResult(
+                oldPath = file.path,
+                newPath = file.path,
+                newName = file.name,
+                newUriString = file.uriString,
+                newFormat = file.format,
+                renamed = false,
+                error = "Impossible de renommer le fichier : ${e.message ?: "erreur inconnue"}."
+            )
+        }
     }
 
     internal fun matchScanFormat(fileName: String): BundleFormat? {

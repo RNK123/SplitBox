@@ -186,3 +186,13 @@ data class BatchDeleteResult(
     val freedBytes: Long,
     val firstError: String? = null
 )
+
+data class FileRenameResult(
+    val oldPath: String,
+    val newPath: String,
+    val newName: String,
+    val newUriString: String,
+    val newFormat: BundleFormat?,
+    val renamed: Boolean,
+    val error: String? = null
+)

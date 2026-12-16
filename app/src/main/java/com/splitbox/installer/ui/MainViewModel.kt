@@ -370,6 +370,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun renameDiscoveredFile(file: DiscoveredFile, newBaseName: String) {
+        viewModelScope.launch {
+            val result = StorageScanner.renameFile(context, file, newBaseName)
+            if (result.renamed) {
+                _discoveredFiles.value = _discoveredFiles.value.map { item ->
+                    if (item.path == file.path) {
+                        item.copy(
+                            path = result.newPath,
+                            uriString = result.newUriString.ifBlank { item.uriString },
+                            name = result.newName,
+                            format = result.newFormat ?: item.format
+                        )
+                    } else {
+                        item
+                    }
+                }
+                if (file.path in _selectedPaths.value) {
+                    _selectedPaths.value = (_selectedPaths.value - file.path) + result.newPath
+                }
+                showSnackbar("Renommé en « ${result.newName} »")
+            } else {
+                showSnackbar(result.error ?: "Impossible de renommer ${file.name}.")
+            }
+        }
+    }
+
     fun deleteSelectedFiles() {
         val selected = _selectedPaths.value
         if (selected.isEmpty()) return

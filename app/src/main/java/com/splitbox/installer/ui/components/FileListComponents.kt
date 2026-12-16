@@ -44,7 +44,8 @@ fun SelectionActionBar(
     selectedTotalBytes: Long,
     onSelectAll: () -> Unit,
     onCancel: () -> Unit,
-    onDeleteSelected: () -> Unit
+    onDeleteSelected: () -> Unit,
+    onRenameSelected: (() -> Unit)? = null
 ) {
     val sizeText = remember(selectedTotalBytes) { formatFileSize(selectedTotalBytes) }
 
@@ -71,6 +72,15 @@ fun SelectionActionBar(
                     color = MaterialTheme.colorScheme.onSecondaryContainer
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selectedCount == 1 && onRenameSelected != null) {
+                        IconButton(onClick = onRenameSelected) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_edit),
+                                contentDescription = "Renommer",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
                     IconButton(onClick = onSelectAll) {
                         Icon(
                             painter = painterResource(R.drawable.ic_select_all),
@@ -120,6 +130,7 @@ fun DiscoveredFileRow(
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onRenameClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     val metaLine = remember(file.parentFolder, file.sizeBytes, file.lastModified) {
@@ -181,13 +192,29 @@ fun DiscoveredFileRow(
                 )
             }
             if (!isSelectionMode) {
-                IconButton(onClick = onDeleteClick) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_delete),
-                        contentDescription = "Supprimer ${file.name}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onRenameClick,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_edit),
+                            contentDescription = "Renommer ${file.name}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_delete),
+                            contentDescription = "Supprimer ${file.name}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }

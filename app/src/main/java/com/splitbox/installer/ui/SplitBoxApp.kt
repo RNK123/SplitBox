@@ -70,6 +70,7 @@ import com.splitbox.installer.ui.components.DiscoveredFileRow
 import com.splitbox.installer.ui.components.FormatBadge
 import com.splitbox.installer.ui.components.HistoryTab
 import com.splitbox.installer.ui.components.InstallSheet
+import com.splitbox.installer.ui.components.RenameFileDialog
 import com.splitbox.installer.ui.components.SelectionActionBar
 import com.splitbox.installer.ui.components.UpdateAvailableBanner
 import com.splitbox.installer.ui.components.UpdateSheet
@@ -102,6 +103,7 @@ fun SplitBoxApp(
     val sourceFileDeleted by viewModel.sourceFileDeleted.collectAsState()
 
     var pendingSingleDelete by remember { mutableStateOf<DiscoveredFile?>(null) }
+    var pendingRename by remember { mutableStateOf<DiscoveredFile?>(null) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(snackbarMessage) {
@@ -224,6 +226,13 @@ fun SplitBoxApp(
                     onOpenFile = { viewModel.openPackageUri(Uri.parse(it.uriString)) },
                     onOpenUpdateSheet = { viewModel.openUpdateSheet() },
                     onDismissUpdate = { viewModel.dismissUpdate(it) },
+                    onRequestRenameSingle = { pendingRename = it },
+                    onRequestRenameSelected = {
+                        val targetPath = selectedPaths.singleOrNull()
+                        if (targetPath != null) {
+                            pendingRename = allFiles.firstOrNull { it.path == targetPath }
+                        }
+                    },
                     onRequestDeleteSingle = { pendingSingleDelete = it },
                     onToggleSelectionMode = { viewModel.toggleSelectionMode() },
                     onToggleFileSelection = { viewModel.toggleFileSelection(it) },
@@ -245,6 +254,17 @@ fun SplitBoxApp(
                 )
             }
         }
+    }
+
+    pendingRename?.let { fileToRename ->
+        RenameFileDialog(
+            file = fileToRename,
+            onConfirm = { newBaseName ->
+                pendingRename = null
+                viewModel.renameDiscoveredFile(fileToRename, newBaseName)
+            },
+            onDismiss = { pendingRename = null }
+        )
     }
 
     pendingSingleDelete?.let { fileToDelete ->
@@ -317,6 +337,8 @@ private fun InstallerTab(
     onOpenFile: (DiscoveredFile) -> Unit,
     onOpenUpdateSheet: () -> Unit,
     onDismissUpdate: (String) -> Unit,
+    onRequestRenameSingle: (DiscoveredFile) -> Unit,
+    onRequestRenameSelected: () -> Unit,
     onRequestDeleteSingle: (DiscoveredFile) -> Unit,
     onToggleSelectionMode: () -> Unit,
     onToggleFileSelection: (String) -> Unit,
@@ -431,7 +453,8 @@ private fun InstallerTab(
                         selectedTotalBytes = selectedTotalBytes,
                         onSelectAll = onSelectAllVisible,
                         onCancel = onClearSelection,
-                        onDeleteSelected = onRequestBatchDelete
+                        onDeleteSelected = onRequestBatchDelete,
+                        onRenameSelected = onRequestRenameSelected
                     )
                 } else {
                     Row(
@@ -585,6 +608,7 @@ private fun InstallerTab(
                                 }
                             },
                             onLongClick = { onToggleFileSelection(file.path) },
+                            onRenameClick = { onRequestRenameSingle(file) },
                             onDeleteClick = { onRequestDeleteSingle(file) }
                         )
                     }
