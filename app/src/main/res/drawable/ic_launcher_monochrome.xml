@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Left lower modular split block -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30.8,44.4 L50.2,54.8 Q52,55.8 52,57.8 L52,79.4 Q52,81.5 50.2,80.5 L30.8,70.1 Q29,69.1 29,67.1 L29,45.5 Q29,43.4 30.8,44.4 Z" />
+
+    <!-- Right lower modular split block -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M77.2,44.4 L57.8,54.8 Q56,55.8 56,57.8 L56,79.4 Q56,81.5 57.8,80.5 L77.2,70.1 Q79,69.1 79,67.1 L79,45.5 Q79,43.4 77.2,44.4 Z" />
+
+    <!-- Floating top cap with negative-space install chevron cutout -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M52.2,27.0 Q54,26.0 55.8,27.0 L75.7,37.6 Q77.5,38.5 75.7,39.5 L55.8,50.1 Q54,51.0 52.2,50.1 L32.3,39.5 Q30.5,38.5 32.3,37.6 Z M46.4,37.4 L48.5,35.3 L52.5,39.0 L52.5,32.5 L55.5,32.5 L55.5,39.0 L59.5,35.3 L61.6,37.4 L54,44.2 Z" />
+</vector>

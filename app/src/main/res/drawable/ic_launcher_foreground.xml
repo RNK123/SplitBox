@@ -4,56 +4,107 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <group
-        android:translateX="12"
-        android:translateY="12"
-        android:scaleX="0.65625"
-        android:scaleY="0.65625">
-        <!-- Floating top split-APK cap -->
-        <path android:pathData="M64,20 L98,38 L64,56 L30,38 Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:type="linear"
-                    android:startX="30"
-                    android:startY="20"
-                    android:endX="98"
-                    android:endY="56"
-                    android:startColor="#38BDF8"
-                    android:endColor="#818CF8" />
-            </aapt:attr>
-        </path>
-        <!-- Left split block -->
-        <path android:pathData="M28,46 L60,63 L60,101 L28,84 Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:type="linear"
-                    android:startX="28"
-                    android:startY="46"
-                    android:endX="60"
-                    android:endY="101"
-                    android:startColor="#6366F1"
-                    android:endColor="#4338CA" />
-            </aapt:attr>
-        </path>
-        <!-- Right split block -->
-        <path android:pathData="M68,63 L100,46 L100,84 L68,101 Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:type="linear"
-                    android:startX="68"
-                    android:startY="46"
-                    android:endX="100"
-                    android:endY="101"
-                    android:startColor="#34D399"
-                    android:endColor="#059669" />
-            </aapt:attr>
-        </path>
-        <!-- Install chevron accent on top cap -->
-        <path
-            android:pathData="M55,36 L64,43 L73,36"
-            android:strokeColor="#FFFFFF"
-            android:strokeWidth="3.5"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round" />
-    </group>
+
+    <!-- Subtle inner core glow nestled in the split gap for 3D depth -->
+    <path android:pathData="M34,42 L74,42 L74,76 L34,76 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="55"
+                android:gradientRadius="20">
+                <item android:offset="0.0" android:color="#6638BDF8" />
+                <item android:offset="0.55" android:color="#266366F1" />
+                <item android:offset="1.0" android:color="#00000000" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft ambient shadow beneath the floating top cap -->
+    <path
+        android:pathData="M54,32 L75.5,43.5 L54,55 L32.5,43.5 Z"
+        android:fillColor="#38090A1A" />
+
+    <!-- Left lower modular split block (indigo-violet) -->
+    <path android:pathData="M30.8,44.4 L50.2,54.8 Q52,55.8 52,57.8 L52,79.4 Q52,81.5 50.2,80.5 L30.8,70.1 Q29,69.1 29,67.1 L29,45.5 Q29,43.4 30.8,44.4 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="29"
+                android:startY="44"
+                android:endX="52"
+                android:endY="81">
+                <item android:offset="0.0" android:color="#818CF8" />
+                <item android:offset="0.45" android:color="#6366F1" />
+                <item android:offset="1.0" android:color="#3730A3" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left block top-ridge specular highlight -->
+    <path
+        android:pathData="M30.4,44.7 L50.4,55.4"
+        android:strokeColor="#52FFFFFF"
+        android:strokeWidth="1.0"
+        android:strokeLineCap="round" />
+
+    <!-- Right lower modular split block (emerald-teal) -->
+    <path android:pathData="M77.2,44.4 L57.8,54.8 Q56,55.8 56,57.8 L56,79.4 Q56,81.5 57.8,80.5 L77.2,70.1 Q79,69.1 79,67.1 L79,45.5 Q79,43.4 77.2,44.4 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="79"
+                android:startY="44"
+                android:endX="56"
+                android:endY="81">
+                <item android:offset="0.0" android:color="#34D399" />
+                <item android:offset="0.5" android:color="#10B981" />
+                <item android:offset="1.0" android:color="#047857" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right block top-ridge specular highlight -->
+    <path
+        android:pathData="M77.6,44.7 L57.6,55.4"
+        android:strokeColor="#4DFFFFFF"
+        android:strokeWidth="1.0"
+        android:strokeLineCap="round" />
+
+    <!-- Floating top split-APK cap (sky-cyan to periwinkle-indigo) -->
+    <path android:pathData="M52.2,27.0 Q54,26.0 55.8,27.0 L75.7,37.6 Q77.5,38.5 75.7,39.5 L55.8,50.1 Q54,51.0 52.2,50.1 L32.3,39.5 Q30.5,38.5 32.3,37.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="31"
+                android:startY="26"
+                android:endX="77"
+                android:endY="51">
+                <item android:offset="0.0" android:color="#38BDF8" />
+                <item android:offset="0.55" android:color="#60A5FA" />
+                <item android:offset="1.0" android:color="#818CF8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp specular top-edge highlight on floating cap -->
+    <path
+        android:pathData="M32.8,37.9 L52.5,27.4 Q54,26.6 55.5,27.4 L75.2,37.9"
+        android:strokeColor="#73FFFFFF"
+        android:strokeWidth="1.1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Bold centered install arrow/chevron on floating top cap -->
+    <path
+        android:pathData="M54,33.2 L54,42.0"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M47.8,37.2 L54,42.6 L60.2,37.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 </vector>

@@ -4,6 +4,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Deep cosmic midnight linear gradient -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -11,9 +13,36 @@
                 android:startX="0"
                 android:startY="0"
                 android:endX="108"
-                android:endY="108"
-                android:startColor="#13112B"
-                android:endColor="#231942" />
+                android:endY="108">
+                <item android:offset="0.0" android:color="#0F1026" />
+                <item android:offset="0.52" android:color="#1B1638" />
+                <item android:offset="1.0" android:color="#261B4A" />
+            </gradient>
         </aapt:attr>
     </path>
+
+    <!-- Subtle radial luminous aura centered behind the cube -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="51"
+                android:gradientRadius="48">
+                <item android:offset="0.0" android:color="#476366F1" />
+                <item android:offset="0.48" android:color="#2138BDF8" />
+                <item android:offset="1.0" android:color="#000F1026" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Faint geometric isometric depth accents -->
+    <path
+        android:pathData="M54,10 L96,32.5 L96,75.5 L54,98 L12,75.5 L12,32.5 Z"
+        android:strokeColor="#14818CF8"
+        android:strokeWidth="0.9" />
+    <path
+        android:pathData="M54,18 L89,36.8 L89,71.2 L54,90 L19,71.2 L19,36.8 Z"
+        android:strokeColor="#1038BDF8"
+        android:strokeWidth="0.7" />
 </vector>
