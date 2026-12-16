@@ -6,5 +6,5 @@
 -keep class com.splitbox.installer.core.XapkExpansion** { *; }
 -keep class com.splitbox.installer.core.ApkmInfo** { *; }
 -keep class com.splitbox.installer.core.SaiMeta** { *; }
--keep class com.splitbox.installer.model.HistoryEntry** { *; }
+-keep class com.splitbox.installer.model.** { *; }
 -keepclassmembers class **$$serializer { *; }
