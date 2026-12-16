@@ -35,27 +35,29 @@ class FastZipReader(private val channel: FileChannel) {
         private const val LOCAL_HEADER_SIG = 0x04034b50
         private const val METHOD_STORED = 0
         private const val METHOD_DEFLATED = 8
+        private const val FAST_EOCD_SEARCH = 4096
         private const val MAX_EOCD_SEARCH = 65535 + 22
+        private const val MIN_INFLATER_BUF = 4096L
+        private const val MAX_INFLATER_BUF = 131072L
     }
 
     fun listEntries(): List<ZipEntryMeta> {
         val fileSize = channel.size()
         if (fileSize < 22) throw IOException("Fichier ZIP trop petit ($fileSize octets)")
 
-        val searchLen = min(fileSize, MAX_EOCD_SEARCH.toLong()).toInt()
-        val tailOffset = fileSize - searchLen
-        val tailBuf = readFullyAt(tailOffset, searchLen)
+        // Fast-path: la quasi-totalité des archives ont un commentaire vide ou court (< 4 Ko)
+        val fastLen = min(fileSize, FAST_EOCD_SEARCH.toLong()).toInt()
+        var tailOffset = fileSize - fastLen
+        var tailBuf = readFullyAt(tailOffset, fastLen)
         tailBuf.order(ByteOrder.LITTLE_ENDIAN)
+        var eocdPosInBuf = findEocdOffset(tailBuf, fastLen)
 
-        var eocdPosInBuf = -1
-        for (i in searchLen - 22 downTo 0) {
-            if (tailBuf.getInt(i) == EOCD_SIG) {
-                val commentLen = tailBuf.getShort(i + 20).toInt() and 0xFFFF
-                if (i + 22 + commentLen == searchLen) {
-                    eocdPosInBuf = i
-                    break
-                }
-            }
+        if (eocdPosInBuf < 0 && fileSize > FAST_EOCD_SEARCH) {
+            val fullLen = min(fileSize, MAX_EOCD_SEARCH.toLong()).toInt()
+            tailOffset = fileSize - fullLen
+            tailBuf = readFullyAt(tailOffset, fullLen)
+            tailBuf.order(ByteOrder.LITTLE_ENDIAN)
+            eocdPosInBuf = findEocdOffset(tailBuf, fullLen)
         }
         if (eocdPosInBuf < 0) throw IOException("Signature EOCD ZIP introuvable")
 
@@ -65,10 +67,20 @@ class FastZipReader(private val channel: FileChannel) {
 
         val eocdAbsOffset = tailOffset + eocdPosInBuf
         if (eocdAbsOffset >= 20) {
-            val locBuf = readFullyAt(eocdAbsOffset - 20, 20)
-            locBuf.order(ByteOrder.LITTLE_ENDIAN)
-            if (locBuf.getInt(0) == ZIP64_LOCATOR_SIG) {
-                val zip64EocdOffset = locBuf.getLong(8)
+            val locSig: Int
+            val zip64EocdOffset: Long
+            if (eocdPosInBuf >= 20) {
+                // Déjà présent dans tailBuf : aucun appel système supplémentaire
+                val locBase = eocdPosInBuf - 20
+                locSig = tailBuf.getInt(locBase)
+                zip64EocdOffset = tailBuf.getLong(locBase + 8)
+            } else {
+                val locBuf = readFullyAt(eocdAbsOffset - 20, 20)
+                locBuf.order(ByteOrder.LITTLE_ENDIAN)
+                locSig = locBuf.getInt(0)
+                zip64EocdOffset = locBuf.getLong(8)
+            }
+            if (locSig == ZIP64_LOCATOR_SIG) {
                 if (zip64EocdOffset < 0 || zip64EocdOffset > fileSize - 56) {
                     throw IOException("ZIP64 EOCD offset invalide ($zip64EocdOffset)")
                 }
@@ -86,13 +98,14 @@ class FastZipReader(private val channel: FileChannel) {
             throw IOException("Central Directory ZIP invalide (offset=$cdOffset, size=$cdSize)")
         }
 
-        val cdBytes = ByteArray(cdSize.toInt())
-        readFullyAt(cdOffset, cdBytes.size).get(cdBytes)
-        val cdBuf = ByteBuffer.wrap(cdBytes).order(ByteOrder.LITTLE_ENDIAN)
+        // Lecture directe dans un seul tableau sans double copie
+        val cdBuf = readFullyAt(cdOffset, cdSize.toInt()).order(ByteOrder.LITTLE_ENDIAN)
+        val cdBytes = cdBuf.array()
+        val cdLen = cdBytes.size
 
         val entries = ArrayList<ZipEntryMeta>(totalEntries.toInt().coerceIn(0, 4096))
         var pos = 0
-        while (pos + 46 <= cdBytes.size) {
+        while (pos + 46 <= cdLen) {
             val sig = cdBuf.getInt(pos)
             if (sig != CD_HEADER_SIG) break
 
@@ -170,12 +183,15 @@ class FastZipReader(private val channel: FileChannel) {
         val bounded = ChannelSliceInputStream(channel, dataOffset, entry.compressedSize)
         return when (entry.method) {
             METHOD_STORED -> bounded
-            METHOD_DEFLATED -> object : InflaterInputStream(bounded, Inflater(true), 131072) {
-                override fun close() {
-                    try {
-                        super.close()
-                    } finally {
-                        inf.end()
+            METHOD_DEFLATED -> {
+                val inflBufSize = entry.compressedSize.coerceIn(MIN_INFLATER_BUF, MAX_INFLATER_BUF).toInt()
+                object : InflaterInputStream(bounded, Inflater(true), inflBufSize) {
+                    override fun close() {
+                        try {
+                            super.close()
+                        } finally {
+                            inf.end()
+                        }
                     }
                 }
             }
@@ -189,9 +205,10 @@ class FastZipReader(private val channel: FileChannel) {
             throw IOException("Entrée ${entry.name} trop volumineuse (${entry.uncompressedSize} octets)")
         }
         val initialCap = entry.uncompressedSize.toInt().coerceIn(min(256, maxBytes), maxBytes)
-        val out = ByteArrayOutputStream(initialCap)
+        val out = ExactByteArrayOutputStream(initialCap)
+        val chunkSize = entry.uncompressedSize.toInt().coerceIn(512, 16384)
         openEntryStream(entry).use { input ->
-            val buf = ByteArray(16384)
+            val buf = ByteArray(chunkSize)
             var total = 0
             while (true) {
                 val read = input.read(buf)
@@ -202,7 +219,23 @@ class FastZipReader(private val channel: FileChannel) {
                 out.write(buf, 0, read)
             }
         }
-        return out.toByteArray()
+        return out.toByteArrayExact()
+    }
+
+    private fun findEocdOffset(buf: ByteBuffer, searchLen: Int): Int {
+        for (i in searchLen - 22 downTo 0) {
+            if (buf.getInt(i) == EOCD_SIG) {
+                val commentLen = buf.getShort(i + 20).toInt() and 0xFFFF
+                if (i + 22 + commentLen == searchLen) {
+                    return i
+                }
+            }
+        }
+        return -1
+    }
+
+    private class ExactByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+        fun toByteArrayExact(): ByteArray = if (count == buf.size) buf else toByteArray()
     }
 
     private fun readFullyAt(offset: Long, length: Int): ByteBuffer {
@@ -227,16 +260,19 @@ class FastZipReader(private val channel: FileChannel) {
     ) : InputStream() {
         private var currentPos = startOffset
         private var remaining = length
-        private val singleByteBuf = ByteBuffer.allocate(1)
+        private var singleByteBuf: ByteBuffer? = null
+        private var cachedArray: ByteArray? = null
+        private var cachedBuf: ByteBuffer? = null
 
         override fun read(): Int {
             if (remaining <= 0) return -1
-            singleByteBuf.clear()
-            val n = channel.read(singleByteBuf, currentPos)
+            val buf = singleByteBuf ?: ByteBuffer.allocate(1).also { singleByteBuf = it }
+            buf.clear()
+            val n = channel.read(buf, currentPos)
             if (n <= 0) return -1
             currentPos += n
             remaining -= n
-            return singleByteBuf.get(0).toInt() and 0xFF
+            return buf.get(0).toInt() and 0xFF
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
@@ -244,7 +280,18 @@ class FastZipReader(private val channel: FileChannel) {
             if (remaining <= 0) return -1
             val toRead = min(len.toLong(), remaining).toInt()
             if (toRead <= 0) return 0
-            val buf = ByteBuffer.wrap(b, off, toRead)
+            val buf = if (b === cachedArray) {
+                cachedBuf!!.apply {
+                    clear()
+                    position(off)
+                    limit(off + toRead)
+                }
+            } else {
+                ByteBuffer.wrap(b, off, toRead).also {
+                    cachedArray = b
+                    cachedBuf = it
+                }
+            }
             val n = channel.read(buf, currentPos)
             if (n <= 0) return -1
             currentPos += n

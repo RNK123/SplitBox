@@ -31,7 +31,7 @@ object DeviceProfileProvider {
     }
 
     fun normalizeAbi(abi: String): String =
-        abi.trim().lowercase().replace("-", "_")
+        abi.trim().lowercase().replace('-', '_')
 
     fun dpiToBucket(dpi: Int): String = when {
         dpi <= 120 -> "ldpi"

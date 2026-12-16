@@ -14,14 +14,22 @@ enum class BundleFormat(val label: String) {
 
     companion object {
         fun fromFileName(name: String): BundleFormat? {
-            val lower = name.lowercase()
-            return when {
-                lower.endsWith(".apk") -> APK
-                lower.endsWith(".apks") -> APKS
-                lower.endsWith(".xapk") -> XAPK
-                lower.endsWith(".apkm") -> APKM
-                lower.endsWith(".apkb") -> APKB
-                lower.endsWith(".zip") -> ZIP
+            val dot = name.lastIndexOf('.')
+            if (dot < 0 || dot >= name.length - 1) return null
+            val extStart = dot + 1
+            return when (name.length - extStart) {
+                3 -> when {
+                    name.regionMatches(extStart, "apk", 0, 3, ignoreCase = true) -> APK
+                    name.regionMatches(extStart, "zip", 0, 3, ignoreCase = true) -> ZIP
+                    else -> null
+                }
+                4 -> when {
+                    name.regionMatches(extStart, "apks", 0, 4, ignoreCase = true) -> APKS
+                    name.regionMatches(extStart, "xapk", 0, 4, ignoreCase = true) -> XAPK
+                    name.regionMatches(extStart, "apkm", 0, 4, ignoreCase = true) -> APKM
+                    name.regionMatches(extStart, "apkb", 0, 4, ignoreCase = true) -> APKB
+                    else -> null
+                }
                 else -> null
             }
         }
@@ -100,7 +108,16 @@ data class InspectedPackage(
         get() = splits.filter { it.selected }
 
     val selectedSizeBytes: Long
-        get() = selectedSplits.sumOf { it.sizeBytes } + obbFiles.sumOf { it.sizeBytes }
+        get() {
+            var total = 0L
+            for (split in splits) {
+                if (split.selected) total += split.sizeBytes
+            }
+            for (obb in obbFiles) {
+                total += obb.sizeBytes
+            }
+            return total
+        }
 }
 
 sealed interface InstallState {
@@ -152,4 +169,20 @@ data class HistoryEntry(
     val timestampMs: Long,
     val success: Boolean,
     val errorSummary: String? = null
+)
+
+data class FileDeleteResult(
+    val path: String,
+    val name: String,
+    val deleted: Boolean,
+    val freedBytes: Long,
+    val error: String? = null
+)
+
+data class BatchDeleteResult(
+    val deletedPaths: Set<String>,
+    val deletedCount: Int,
+    val failedCount: Int,
+    val freedBytes: Long,
+    val firstError: String? = null
 )

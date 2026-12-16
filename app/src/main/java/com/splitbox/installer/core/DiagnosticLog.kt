@@ -14,6 +14,10 @@ object DiagnosticLog {
     private const val DEFAULT_MAX_BYTES = 128L * 1024L
 
     private val lock = Any()
+    private val timestampFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+
     @Volatile
     private var logFile: File? = null
     @Volatile
@@ -57,8 +61,19 @@ object DiagnosticLog {
     fun readRecent(maxLines: Int = 50, fileOverride: File? = null): List<String> {
         val target = fileOverride ?: synchronized(lock) { logFile } ?: return emptyList()
         if (!target.exists()) return emptyList()
-        val lines = runCatching { target.readLines() }.getOrDefault(emptyList())
-        return if (maxLines > 0 && lines.size > maxLines) lines.takeLast(maxLines) else lines
+        if (maxLines <= 0) {
+            return runCatching { target.readLines() }.getOrDefault(emptyList())
+        }
+        return runCatching {
+            val ring = ArrayDeque<String>(maxLines)
+            target.useLines { seq ->
+                for (line in seq) {
+                    if (ring.size == maxLines) ring.removeFirst()
+                    ring.addLast(line)
+                }
+            }
+            ring.toList()
+        }.getOrDefault(emptyList())
     }
 
     private fun writeLocked(target: File, limitBytes: Long, level: String, tag: String, message: String) {
@@ -69,11 +84,13 @@ object DiagnosticLog {
                 if (backup.exists()) backup.delete()
                 target.renameTo(backup)
             }
-            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
+            val clean = if (message.indexOf('\r') < 0 && message.indexOf('\n') < 0) {
+                message
+            } else {
+                message.replace('\r', ' ').replace('\n', ' ')
             }
-            val clean = message.replace('\r', ' ').replace('\n', ' ')
-            target.appendText("[${fmt.format(Date())}] $level [$tag] $clean\n")
+            val ts = timestampFormat.format(Date())
+            target.appendText("[$ts] $level [$tag] $clean\n")
         }
     }
 }

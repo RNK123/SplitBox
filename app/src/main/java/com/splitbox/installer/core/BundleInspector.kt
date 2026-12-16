@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
@@ -62,16 +63,21 @@ class BundleInspector(private val context: Context) {
 
         // Fallback si le ContentProvider n'est pas seekable : copie en staging
         val tempArchive = File(ensureStagingDir(), "bundle_tmp.zip")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(tempArchive).use { output ->
-                input.copyTo(output, bufferSize = 65536)
-            }
-        } ?: error("Impossible d'ouvrir le fichier sélectionné.")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempArchive).use { output ->
+                    input.copyTo(output, bufferSize = 131072)
+                }
+            } ?: error("Impossible d'ouvrir le fichier sélectionné.")
 
-        val actualSize = if (fileSize > 0) fileSize else tempArchive.length()
-        FileInputStream(tempArchive).use { fis ->
-            val reader = FastZipReader(fis.channel)
-            inspectArchive(reader, uri.toString(), fileName, actualSize, initialFormat, device)
+            val actualSize = if (fileSize > 0) fileSize else tempArchive.length()
+            FileInputStream(tempArchive).use { fis ->
+                val reader = FastZipReader(fis.channel)
+                inspectArchive(reader, uri.toString(), fileName, actualSize, initialFormat, device)
+            }
+        } catch (t: Throwable) {
+            tempArchive.delete()
+            throw t
         }
     }
 
@@ -135,8 +141,8 @@ class BundleInspector(private val context: Context) {
         device: DeviceProfile
     ): InspectedPackage {
         val core = inspectArchiveCore(reader, initialFormat, device)
-        val entries = core.entries
         val entryByName = core.entryByLowerName
+        val entryByExactName = core.entryByExactName
         val detectedFormat = core.format
         val metadata = core.metadata
         val selection = core.selection
@@ -146,7 +152,7 @@ class BundleInspector(private val context: Context) {
         entryByName[iconEntryName]?.let { iconEntry ->
             runCatching {
                 val bytes = reader.readEntryBytes(iconEntry, maxBytes = 4 * 1024 * 1024)
-                iconBitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                iconBitmap = decodeSampledIcon(bytes, MAX_ICON_SIZE_PX)
             }
         }
 
@@ -154,16 +160,19 @@ class BundleInspector(private val context: Context) {
         var apkArchiveInfo: ArchiveApkInfo? = null
         if (metadata?.packageName == null || iconBitmap == null) {
             val baseSplit = selection.splits.firstOrNull { it.category == SplitCategory.BASE } ?: selection.splits.first()
-            val baseEntry = entries.firstOrNull { it.name == baseSplit.entryPath }
+            val baseEntry = entryByExactName[baseSplit.entryPath]
             if (baseEntry != null) {
                 val tmpBase = File(ensureStagingDir(), "base_inspect.apk")
-                runCatching {
-                    reader.openEntryStream(baseEntry).use { input ->
-                        FileOutputStream(tmpBase).use { out -> input.copyTo(out, 65536) }
+                try {
+                    runCatching {
+                        reader.openEntryStream(baseEntry).use { input ->
+                            FileOutputStream(tmpBase).use { out -> input.copyTo(out, 131072) }
+                        }
+                        apkArchiveInfo = queryArchiveInfo(tmpBase.absolutePath, loadIcon = iconBitmap == null)
                     }
-                    apkArchiveInfo = queryArchiveInfo(tmpBase.absolutePath)
+                } finally {
+                    tmpBase.delete()
                 }
-                tmpBase.delete()
             }
         }
 
@@ -193,7 +202,7 @@ class BundleInspector(private val context: Context) {
             installedInfo = installed,
             versionComparison = comparison,
             abiWarning = selection.abiWarning,
-            cachedZipEntries = entries.associateBy { it.name }
+            cachedZipEntries = entryByExactName
         )
     }
 
@@ -206,7 +215,7 @@ class BundleInspector(private val context: Context) {
         val icon: Bitmap?
     )
 
-    private fun queryArchiveInfo(apkPath: String): ArchiveApkInfo? {
+    private fun queryArchiveInfo(apkPath: String, loadIcon: Boolean = true): ArchiveApkInfo? {
         val pm = context.packageManager
         val pkgInfo: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(0))
@@ -220,7 +229,7 @@ class BundleInspector(private val context: Context) {
         appInfo?.publicSourceDir = apkPath
 
         val label = appInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
-        val icon = appInfo?.loadIcon(pm)?.let { drawableToBitmap(it) }
+        val icon = if (loadIcon) appInfo?.loadIcon(pm)?.let { drawableToBitmap(it, MAX_ICON_SIZE_PX) } else null
         val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             pkgInfo.longVersionCode
         } else {
@@ -286,12 +295,51 @@ class BundleInspector(private val context: Context) {
         return name to size
     }
 
-    private fun drawableToBitmap(drawable: Drawable): Bitmap {
-        if (drawable is BitmapDrawable && drawable.bitmap != null) {
-            return drawable.bitmap
+    private fun decodeSampledIcon(bytes: ByteArray, maxSizePx: Int = MAX_ICON_SIZE_PX): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(srcW, srcH, maxSizePx)
         }
-        val w = drawable.intrinsicWidth.coerceIn(64, 256)
-        val h = drawable.intrinsicHeight.coerceIn(64, 256)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+        if (decoded.width <= maxSizePx && decoded.height <= maxSizePx) {
+            return decoded
+        }
+        val scale = minOf(maxSizePx.toFloat() / decoded.width, maxSizePx.toFloat() / decoded.height)
+        val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
+
+    private fun drawableToBitmap(drawable: Drawable, maxSizePx: Int = MAX_ICON_SIZE_PX): Bitmap {
+        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            val bmp = drawable.bitmap
+            if (bmp.width <= maxSizePx && bmp.height <= maxSizePx) {
+                return bmp
+            }
+            val scale = minOf(maxSizePx.toFloat() / bmp.width, maxSizePx.toFloat() / bmp.height)
+            val targetW = (bmp.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (bmp.height * scale).toInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+        }
+        val rawW = drawable.intrinsicWidth
+        val rawH = drawable.intrinsicHeight
+        val (w, h) = if (rawW > 0 && rawH > 0) {
+            if (rawW <= maxSizePx && rawH <= maxSizePx) {
+                rawW.coerceAtLeast(64) to rawH.coerceAtLeast(64)
+            } else {
+                val scale = minOf(maxSizePx.toFloat() / rawW, maxSizePx.toFloat() / rawH)
+                (rawW * scale).toInt().coerceAtLeast(1) to (rawH * scale).toInt().coerceAtLeast(1)
+            }
+        } else {
+            maxSizePx to maxSizePx
+        }
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, canvas.width, canvas.height)
@@ -305,10 +353,24 @@ class BundleInspector(private val context: Context) {
         val selection: SplitSelectionResult,
         val obbFiles: List<ObbEntry>,
         val entries: List<ZipEntryMeta>,
-        val entryByLowerName: Map<String, ZipEntryMeta>
+        val entryByLowerName: Map<String, ZipEntryMeta>,
+        val entryByExactName: Map<String, ZipEntryMeta> = emptyMap()
     )
 
     companion object {
+        internal const val MAX_ICON_SIZE_PX = 192
+
+        internal fun computeInSampleSize(srcWidth: Int, srcHeight: Int, maxSizePx: Int = MAX_ICON_SIZE_PX): Int {
+            if (srcWidth <= 0 || srcHeight <= 0 || maxSizePx <= 0) return 1
+            var inSampleSize = 1
+            var halfW = srcWidth / 2
+            var halfH = srcHeight / 2
+            while ((halfW / inSampleSize) >= maxSizePx && (halfH / inSampleSize) >= maxSizePx) {
+                inSampleSize *= 2
+            }
+            return inSampleSize
+        }
+
         internal fun compareVersions(newCode: Long?, installed: InstalledAppInfo?): VersionComparison {
             if (installed == null) return VersionComparison.NEW_INSTALL
             if (newCode == null) return VersionComparison.UPDATE
@@ -325,7 +387,12 @@ class BundleInspector(private val context: Context) {
             device: DeviceProfile
         ): ArchiveInspectionCore {
             val entries = reader.listEntries()
-            val entryByName = entries.associateBy { it.name.lowercase() }
+            val entryByExactName = HashMap<String, ZipEntryMeta>(entries.size)
+            val entryByName = HashMap<String, ZipEntryMeta>(entries.size)
+            for (entry in entries) {
+                entryByExactName[entry.name] = entry
+                entryByName[entry.name.lowercase()] = entry
+            }
 
             var detectedFormat = initialFormat
             var metadata: ParsedBundleMetadata? = null
@@ -365,7 +432,7 @@ class BundleInspector(private val context: Context) {
             }
 
             val obbs = metadata?.obbMappings?.mapNotNull { (entryPath, installPath) ->
-                val obbEntry = entries.firstOrNull { !it.isDirectory && it.name == entryPath }
+                val obbEntry = entryByExactName[entryPath]?.takeIf { !it.isDirectory }
                     ?: return@mapNotNull null
                 ObbEntry(
                     entryPath = obbEntry.name,
@@ -380,7 +447,8 @@ class BundleInspector(private val context: Context) {
                 selection = selection,
                 obbFiles = obbs,
                 entries = entries,
-                entryByLowerName = entryByName
+                entryByLowerName = entryByName,
+                entryByExactName = entryByExactName
             )
         }
     }

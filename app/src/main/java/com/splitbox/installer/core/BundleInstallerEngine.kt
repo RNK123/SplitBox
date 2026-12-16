@@ -9,11 +9,17 @@ import android.os.Build
 import android.os.Environment
 import com.splitbox.installer.model.BundleFormat
 import com.splitbox.installer.model.InspectedPackage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 
 data class InstallProgress(
     val stage: String,
@@ -33,10 +39,18 @@ class BundleInstallerEngine(private val context: Context) {
         val selectedSplits = pkg.selectedSplits
         require(selectedSplits.isNotEmpty()) { "Aucun module APK sélectionné." }
 
+        val job = currentCoroutineContext()[Job]
+        job?.ensureActive()
+
+        val sharedBuffer = ByteArray(STREAM_BUFFER_SIZE)
+        val emitter = ProgressEmitter(onProgress)
+
         var obbWarning: String? = null
         if (pkg.obbFiles.isNotEmpty()) {
-            obbWarning = extractObbsIfPossible(pkg, onProgress)
+            obbWarning = extractObbsIfPossible(pkg, sharedBuffer, emitter, job)
         }
+
+        job?.ensureActive()
 
         val packageInstaller = context.packageManager.packageInstaller
         val totalApkBytes = selectedSplits.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -57,19 +71,20 @@ class BundleInstallerEngine(private val context: Context) {
 
         try {
             if (pkg.format == BundleFormat.APK) {
-                streamSingleApk(pkg, session, totalApkBytes, onProgress)
+                streamSingleApk(pkg, session, totalApkBytes, sharedBuffer, emitter, job)
             } else {
-                streamBundleSplits(pkg, session, totalApkBytes, onProgress)
+                streamBundleSplits(pkg, session, totalApkBytes, sharedBuffer, emitter, job)
             }
 
-            onProgress(
-                InstallProgress(
-                    stage = "Finalisation de la session…",
-                    progress = 1f,
-                    currentItem = pkg.appName,
-                    writtenBytes = totalApkBytes,
-                    totalBytes = totalApkBytes
-                )
+            job?.ensureActive()
+
+            emitter.emit(
+                stage = "Finalisation de la session…",
+                progress = 1f,
+                currentItem = pkg.appName,
+                writtenBytes = totalApkBytes,
+                totalBytes = totalApkBytes,
+                force = true
             )
 
             val callbackIntent = Intent(context, InstallResultReceiver::class.java)
@@ -89,7 +104,9 @@ class BundleInstallerEngine(private val context: Context) {
         pkg: InspectedPackage,
         session: PackageInstaller.Session,
         totalBytes: Long,
-        onProgress: (InstallProgress) -> Unit
+        buffer: ByteArray,
+        emitter: ProgressEmitter,
+        job: Job?
     ) {
         val cachedFile = pkg.cachedSingleApkPath?.let { File(it) }?.takeIf { it.exists() }
         val input = if (cachedFile != null) {
@@ -99,9 +116,28 @@ class BundleInstallerEngine(private val context: Context) {
                 ?: error("Impossible de lire l'APK.")
         }
 
+        emitter.emit(
+            stage = STAGE_EXTRACT_AND_WRITE,
+            progress = 0f,
+            currentItem = pkg.fileName,
+            writtenBytes = 0L,
+            totalBytes = totalBytes,
+            force = true
+        )
+
         input.use { stream ->
             session.openWrite("00_base.apk", 0, if (totalBytes > 0) totalBytes else -1L).use { out ->
-                copyWithProgress(stream, out, pkg.fileName, 0L, totalBytes, onProgress)
+                copyWithProgress(
+                    input = stream,
+                    out = out,
+                    buffer = buffer,
+                    stage = STAGE_EXTRACT_AND_WRITE,
+                    itemName = pkg.fileName,
+                    baseWritten = 0L,
+                    totalBytes = totalBytes,
+                    emitter = emitter,
+                    job = job
+                )
                 session.fsync(out)
             }
         }
@@ -111,7 +147,9 @@ class BundleInstallerEngine(private val context: Context) {
         pkg: InspectedPackage,
         session: PackageInstaller.Session,
         totalBytes: Long,
-        onProgress: (InstallProgress) -> Unit
+        buffer: ByteArray,
+        emitter: ProgressEmitter,
+        job: Job?
     ) {
         val uri = Uri.parse(pkg.uriString)
         val stagedTmp = File(context.cacheDir, "staging/bundle_tmp.zip")
@@ -120,7 +158,15 @@ class BundleInstallerEngine(private val context: Context) {
         if (pfd != null) {
             pfd.use { descriptor ->
                 FileInputStream(descriptor.fileDescriptor).use { fis ->
-                    streamSplitsFromReader(FastZipReader(fis.channel), pkg, session, totalBytes, onProgress)
+                    streamSplitsFromReader(
+                        reader = FastZipReader(fis.channel),
+                        pkg = pkg,
+                        session = session,
+                        totalBytes = totalBytes,
+                        buffer = buffer,
+                        emitter = emitter,
+                        job = job
+                    )
                     return
                 }
             }
@@ -129,12 +175,28 @@ class BundleInstallerEngine(private val context: Context) {
         if (!stagedTmp.exists()) {
             stagedTmp.parentFile?.mkdirs()
             context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(stagedTmp).use { out -> input.copyTo(out, 65536) }
+                FileOutputStream(stagedTmp).use { out ->
+                    var read: Int
+                    while (true) {
+                        job?.ensureActive()
+                        read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) out.write(buffer, 0, read)
+                    }
+                }
             } ?: error("Impossible d'ouvrir le bundle.")
         }
 
         FileInputStream(stagedTmp).use { fis ->
-            streamSplitsFromReader(FastZipReader(fis.channel), pkg, session, totalBytes, onProgress)
+            streamSplitsFromReader(
+                reader = FastZipReader(fis.channel),
+                pkg = pkg,
+                session = session,
+                totalBytes = totalBytes,
+                buffer = buffer,
+                emitter = emitter,
+                job = job
+            )
         }
     }
 
@@ -143,12 +205,25 @@ class BundleInstallerEngine(private val context: Context) {
         pkg: InspectedPackage,
         session: PackageInstaller.Session,
         totalBytes: Long,
-        onProgress: (InstallProgress) -> Unit
+        buffer: ByteArray,
+        emitter: ProgressEmitter,
+        job: Job?
     ) {
         val entryMap = pkg.cachedZipEntries.ifEmpty { reader.listEntries().associateBy { it.name } }
         var writtenSoFar = 0L
+        val selectedSplits = pkg.selectedSplits
 
-        pkg.selectedSplits.forEachIndexed { index, split ->
+        emitter.emit(
+            stage = STAGE_EXTRACT_AND_WRITE,
+            progress = 0f,
+            currentItem = selectedSplits.first().displayName,
+            writtenBytes = 0L,
+            totalBytes = totalBytes,
+            force = true
+        )
+
+        selectedSplits.forEachIndexed { index, split ->
+            job?.ensureActive()
             val entry = entryMap[split.entryPath]
                 ?: error("Module introuvable dans l'archive : ${split.entryPath}")
             val safeName = "${index.toString().padStart(2, '0')}_${split.entryPath.replace('/', '_')}"
@@ -159,10 +234,13 @@ class BundleInstallerEngine(private val context: Context) {
                     writtenSoFar = copyWithProgress(
                         input = input,
                         out = out,
+                        buffer = buffer,
+                        stage = STAGE_EXTRACT_AND_WRITE,
                         itemName = split.displayName,
                         baseWritten = writtenSoFar,
                         totalBytes = totalBytes,
-                        onProgress = onProgress
+                        emitter = emitter,
+                        job = job
                     )
                     session.fsync(out)
                 }
@@ -171,83 +249,156 @@ class BundleInstallerEngine(private val context: Context) {
     }
 
     private fun copyWithProgress(
-        input: java.io.InputStream,
-        out: java.io.OutputStream,
+        input: InputStream,
+        out: OutputStream,
+        buffer: ByteArray,
+        stage: String,
         itemName: String,
         baseWritten: Long,
         totalBytes: Long,
-        onProgress: (InstallProgress) -> Unit
+        emitter: ProgressEmitter,
+        job: Job?
     ): Long {
-        val buf = ByteArray(262144)
         var written = baseWritten
-        var lastEmitTime = System.currentTimeMillis()
-        var lastEmitBytes = baseWritten
         while (true) {
-            val read = input.read(buf)
-            if (read <= 0) break
-            out.write(buf, 0, read)
+            job?.ensureActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            out.write(buffer, 0, read)
             written += read
 
-            val now = System.currentTimeMillis()
-            val dt = now - lastEmitTime
-            if (dt >= 80L) {
-                val speed = ((written - lastEmitBytes) * 1000L) / dt.coerceAtLeast(1L)
-                lastEmitTime = now
-                lastEmitBytes = written
-                val progress = if (totalBytes > 0) (written.toFloat() / totalBytes).coerceIn(0f, 0.99f) else 0f
-                onProgress(
-                    InstallProgress(
-                        stage = "Extraction et écriture des modules…",
-                        progress = progress,
-                        currentItem = itemName,
-                        writtenBytes = written,
-                        totalBytes = totalBytes,
-                        speedBytesPerSec = speed
-                    )
-                )
-            }
+            val progress = if (totalBytes > 0L) (written.toFloat() / totalBytes).coerceIn(0f, 0.99f) else 0f
+            emitter.emit(
+                stage = stage,
+                progress = progress,
+                currentItem = itemName,
+                writtenBytes = written,
+                totalBytes = totalBytes,
+                force = false
+            )
         }
         return written
     }
 
     private fun extractObbsIfPossible(
         pkg: InspectedPackage,
-        onProgress: (InstallProgress) -> Unit
+        buffer: ByteArray,
+        emitter: ProgressEmitter,
+        job: Job?
     ): String? {
-        val result = runCatching {
+        return try {
             val extRoot = Environment.getExternalStorageDirectory()
             val uri = Uri.parse(pkg.uriString)
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@runCatching
-            pfd.use { descriptor ->
-                FileInputStream(descriptor.fileDescriptor).use { fis ->
-                    val reader = FastZipReader(fis.channel)
-                    val entryMap = reader.listEntries().associateBy { it.name }
-                    pkg.obbFiles.forEach { obb ->
-                        val entry = entryMap[obb.entryPath] ?: return@forEach
-                        val dest = File(extRoot, obb.installPath)
-                        dest.parentFile?.mkdirs()
-                        onProgress(
-                            InstallProgress(
-                                stage = "Copie des données OBB…",
-                                progress = 0.05f,
-                                currentItem = dest.name,
-                                writtenBytes = 0L,
-                                totalBytes = obb.sizeBytes
+            val stagedTmp = File(context.cacheDir, "staging/bundle_tmp.zip")
+
+            val extractFromReader: (FastZipReader) -> Unit = { reader ->
+                val entryMap = pkg.cachedZipEntries.ifEmpty { reader.listEntries().associateBy { it.name } }
+                val totalObbBytes = pkg.obbFiles.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                var writtenObbBytes = 0L
+
+                for (obb in pkg.obbFiles) {
+                    job?.ensureActive()
+                    val entry = entryMap[obb.entryPath] ?: continue
+                    val dest = File(extRoot, obb.installPath)
+                    dest.parentFile?.mkdirs()
+                    emitter.emit(
+                        stage = STAGE_OBB_COPY,
+                        progress = if (totalObbBytes > 0L) (writtenObbBytes.toFloat() / totalObbBytes).coerceIn(0f, 0.99f) else 0.05f,
+                        currentItem = dest.name,
+                        writtenBytes = writtenObbBytes,
+                        totalBytes = totalObbBytes,
+                        force = true
+                    )
+                    reader.openEntryStream(entry).use { input ->
+                        FileOutputStream(dest).use { out ->
+                            writtenObbBytes = copyWithProgress(
+                                input = input,
+                                out = out,
+                                buffer = buffer,
+                                stage = STAGE_OBB_COPY,
+                                itemName = dest.name,
+                                baseWritten = writtenObbBytes,
+                                totalBytes = totalObbBytes,
+                                emitter = emitter,
+                                job = job
                             )
-                        )
-                        reader.openEntryStream(entry).use { input ->
-                            FileOutputStream(dest).use { out -> input.copyTo(out, 65536) }
                         }
                     }
                 }
             }
-        }
-        return if (result.isFailure) {
+
+            val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            if (pfd != null) {
+                pfd.use { descriptor ->
+                    FileInputStream(descriptor.fileDescriptor).use { fis ->
+                        extractFromReader(FastZipReader(fis.channel))
+                    }
+                }
+            } else if (stagedTmp.exists()) {
+                FileInputStream(stagedTmp).use { fis ->
+                    extractFromReader(FastZipReader(fis.channel))
+                }
+            }
+            null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             "Application installée, mais les fichiers OBB n'ont pas pu être copiés (accès Android/obb restreint)."
-        } else null
+        }
+    }
+
+    private class ProgressEmitter(
+        private val onProgress: (InstallProgress) -> Unit
+    ) {
+        private var lastEmitNanos: Long = 0L
+        private var lastEmitBytes: Long = 0L
+        private var lastStage: String? = null
+
+        fun emit(
+            stage: String,
+            progress: Float,
+            currentItem: String,
+            writtenBytes: Long,
+            totalBytes: Long,
+            force: Boolean
+        ) {
+            val now = System.nanoTime()
+            val stageChanged = stage != lastStage
+            val elapsedNs = now - lastEmitNanos
+            if (!force && !stageChanged && lastEmitNanos != 0L && elapsedNs < PROGRESS_THROTTLE_NS) {
+                return
+            }
+
+            val speed = if (!stageChanged && lastEmitNanos != 0L && elapsedNs > 0L && writtenBytes >= lastEmitBytes) {
+                ((writtenBytes - lastEmitBytes) * 1_000_000_000L) / elapsedNs
+            } else {
+                0L
+            }
+
+            lastEmitNanos = now
+            lastEmitBytes = writtenBytes
+            lastStage = stage
+
+            onProgress(
+                InstallProgress(
+                    stage = stage,
+                    progress = progress,
+                    currentItem = currentItem,
+                    writtenBytes = writtenBytes,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = speed
+                )
+            )
+        }
     }
 
     companion object {
+        private const val STREAM_BUFFER_SIZE = 262144
+        private const val PROGRESS_THROTTLE_NS = 75_000_000L
+        private const val STAGE_EXTRACT_AND_WRITE = "Extraction et écriture des modules…"
+        private const val STAGE_OBB_COPY = "Copie des données OBB…"
+
         fun mapFailureMessage(status: Int, rawMessage: String?): String = when (status) {
             PackageInstaller.STATUS_FAILURE_ABORTED -> "Installation annulée par l'utilisateur."
             PackageInstaller.STATUS_FAILURE_BLOCKED -> "Installation bloquée par le système ou Play Protect."
